@@ -1,0 +1,1470 @@
+%md
+# Imports
+import pandas as pd
+import numpy as np
+from itertools import product
+%md
+# Merged base data (func)
+# prepare price recommendation base data (view)
+def get_merged_view_name():
+
+  query_merged_view = """
+  WITH joined_data AS (
+      SELECT DISTINCT
+          base.material_group_name,
+          base.demand_group,
+          base.material_id,
+          base.region_name,
+          base.avg_weekly_quantity,
+          base.avg_weekly_unit_price,
+          base.elasticity,
+          base.beta,
+          base.beta_curr,
+          base.error,
+          base.error_curr,
+          base.current_price,
+          base.current_qty,
+          opt.optimal_price,
+          opt.perc_change_price,
+          opt.category_name,
+          comp.competitor_price,
+          comp.direct_match_found,
+          comp.avg_dg_price_diff_perc,
+          comp.competitor_price_adj,
+          comp.comp_price_imputated_flag,
+          sku.sales_3m,
+          sku.gp_val_3m,
+          sku.gp_perc_3m,
+          sku.sales_lm,
+          sku.gp_val_lm,
+          sku.gp_perc_lm,
+          sku.mg_gp_perc_3m,
+          sku.dg_gp_perc_lm,
+          sku.dg_gp_perc_3m,
+          sku.mg_gp_perc_lm,
+          sku.mg_gp_idx_3m,
+          sku.dg_gp_idx_3m,
+          sku.mg_gp_idx_lm,
+          sku.dg_gp_idx_lm,
+          sales_delta.sales_change_perc_mat,
+          sales_delta.sales_change_perc_lq,
+          sales_delta.mg_sales_change_perc_mat,
+          sales_delta.mg_sales_change_perc_lq,
+          contri.mg_sales_contri
+      FROM analytics.pricing.base_opt_data AS base
+      LEFT JOIN analytics.pricing.optimal_price_info_base AS opt
+          ON base.material_id = opt.material_id
+          AND base.region_name = opt.region_name
+      LEFT JOIN analytics.pricing.opt_param_comp_merged_price_info AS comp
+          ON base.material_id = comp.material_id
+          AND base.region_name = comp.region_name
+      LEFT JOIN analytics.pricing.sku_gp_perc_info_final AS sku
+          ON base.material_id = sku.material_id
+          AND base.region_name = sku.region_name
+      LEFT JOIN analytics.pricing.hhc_sku_sales_delta AS sales_delta
+          ON base.material_id = sales_delta.material_id
+          AND base.region_name = sales_delta.region_name
+      LEFT JOIN analytics.pricing.hhc_cluster_sku_info_remapped as contri
+          ON base.material_id = contri.material_id
+  )
+
+  SELECT * FROM joined_data
+
+  """
+  view_name = 'hhc_final_merged_view_all_metrics'
+  spark.sql(query_merged_view).createOrReplaceTempView(view_name)
+
+  return view_name
+merged_view_all_metrics = get_merged_view_name()
+
+spark.sql(f"""select * from {merged_view_all_metrics}""").display()
+%md
+# Clean base data (func)
+def get_clean_merged_df():
+
+  merged_view_all_metrics = get_merged_view_name()
+
+  df_final_merged = spark.table(f"{merged_view_all_metrics}")
+
+  FINAL_COLS = [
+  'category_name',
+  'material_group_name',
+  'demand_group',
+  'material_id',
+  'region_name',
+  'current_price',
+  'current_qty',
+  'optimal_price',
+  'perc_change_price',
+  'competitor_price_adj',
+  'gp_perc_3m',
+  'sales_change_perc_mat',
+  'beta_curr',
+  'error_curr',
+  'elasticity',
+  'mg_sales_contri'
+  ]
+
+  df_rec_price_base_data = df_final_merged.toPandas()[FINAL_COLS]
+
+  # creating the 'insufficient_info_flag' column
+  df_rec_price_base_data['insufficient_info_flag'] = (
+      df_rec_price_base_data[['competitor_price_adj', 'gp_perc_3m', 'sales_change_perc_mat']].isnull().any(axis=1).astype(int)
+  )
+
+  # filtering only for non problematic SKU records (will lead to dropping of some SKUs where sufficient secondary metrics like (competition data, sales change, and gp_perc) are not available)
+  df_rec_price_base_data_cln = df_rec_price_base_data[df_rec_price_base_data.insufficient_info_flag==0].copy()
+
+  # check presence of null and update status
+  if df_rec_price_base_data_cln.isna().sum().sum() > 0:
+    raise Exception("Nulls Present in the Dataset!!")
+
+
+  return df_rec_price_base_data_cln
+%md
+# Price Recommendation
+%md
+## decision opt. (func)
+def get_recommended_price(base_df_cln, parameter_list):
+
+    df = base_df_cln.copy()
+
+    # DELTA_THRES_COMPETITION # threshold for competitor price adjustments
+    # MAX_PRICE_DECREASE_GP_6_10 # max decrease for GP margin between 6% and 10%
+    # MAX_PRICE_INCREASE_SALES_DECLINE # max increase for declining sales
+    # PRICE_CHANGE_LOWER_BOUND # min decrease from current price
+    # PRICE_CHANGE_UPPER_BOUND # max increase from current price
+
+    # assign current parameters
+    DELTA_THRES_COMPETITION, MAX_PRICE_DECREASE_GP_6_10, MAX_PRICE_INCREASE_SALES_DECLINE, PRICE_CHANGE_LOWER_BOUND, PRICE_CHANGE_UPPER_BOUND = parameter_list
+
+
+    # Initialize recommended_price with optimal_price
+    df['recommended_price'] = df['optimal_price']
+
+
+    # Initialize a flag to indicate if the price is finalized at any stage
+    df['price_finalized'] = False
+
+
+    # A) GP Margin Based Price Adjustment
+    def gp_margin_adjustment(row):
+        gp_margin = row['gp_perc_3m']
+        current_price = row['current_price']
+        optimal_price = row['recommended_price']
+
+        # If GP margin ≤ 5%
+        if gp_margin <= 0.05:
+            if optimal_price < current_price:
+                row['recommended_price'] = current_price
+                row['price_finalized'] = True
+
+        elif 0.051 <= gp_margin <= 0.10:
+            max_decrease_price = current_price * (1 - MAX_PRICE_DECREASE_GP_6_10)
+            if optimal_price < max_decrease_price:
+                row['recommended_price'] = max_decrease_price
+
+        else:
+            # GP margin > 10%, accept optimal_price as is
+            pass
+        return row
+
+    df = df.apply(gp_margin_adjustment, axis=1)
+
+
+    # B) Competitor Based Price Adjustment
+    def competitor_price_adjustment(row):
+        if row['price_finalized']:
+            return row
+
+        optimal_price = row['recommended_price']
+        competitor_price = row['competitor_price_adj']
+        delta = DELTA_THRES_COMPETITION
+
+        upper_limit = competitor_price * (1 + delta)
+        lower_limit = competitor_price * (1 - delta)
+
+        if optimal_price > upper_limit:
+            row['recommended_price'] = upper_limit
+        elif optimal_price >= lower_limit and optimal_price <= upper_limit:
+            pass
+        elif optimal_price < lower_limit:
+            row['recommended_price'] = lower_limit
+        return row
+
+    df = df.apply(competitor_price_adjustment, axis=1)
+
+
+    # C) Sales Trend Based Price Adjustment
+    def sales_trend_adjustment(row):
+        if row['price_finalized']:
+            return row
+
+        sales_change = row['sales_change_perc_mat']
+        current_price = row['current_price']
+        optimal_price = row['recommended_price']
+
+        if sales_change < -0.10:
+            max_increase_price = current_price * (1 + MAX_PRICE_INCREASE_SALES_DECLINE)
+            if optimal_price > max_increase_price:
+                row['recommended_price'] = max_increase_price
+        else:
+            pass
+        return row
+
+    df = df.apply(sales_trend_adjustment, axis=1)
+
+
+    # Ensuring final recommended_price is within -5% to +10% of current_price
+    def enforce_price_change_bounds(row):
+        current_price = row['current_price']
+        recommended_price = row['recommended_price']
+        lower_bound = current_price * (1 + PRICE_CHANGE_LOWER_BOUND)
+        upper_bound = current_price * (1 + PRICE_CHANGE_UPPER_BOUND)
+
+        if recommended_price < lower_bound:
+            row['recommended_price'] = lower_bound
+        elif recommended_price > upper_bound:
+            row['recommended_price'] = upper_bound
+        return row
+
+
+    df = df.apply(enforce_price_change_bounds, axis=1)
+
+
+    df['perc_change_rec_price'] = ((df['recommended_price'] - df['current_price']) / df['current_price']) * 100
+
+
+    # Prepare the final DataFrame
+    df_rec_price_final_info = df[
+        [
+            'category_name',
+            'material_group_name',
+            'demand_group',
+            'material_id',
+            'region_name',
+            'current_qty',
+            'current_price',
+            'optimal_price',
+            'competitor_price_adj',
+            'gp_perc_3m',
+            'sales_change_perc_mat',
+            'recommended_price',
+            'perc_change_price',
+            'perc_change_rec_price',
+            'beta_curr',
+            'error_curr',
+            'mg_sales_contri'
+        ]
+
+    ].copy()
+
+    df_rec_price_final_info = df_rec_price_final_info.reset_index(drop=True)
+
+    df_rec_price_final_info['recommended_price'] = df_rec_price_final_info.recommended_price.round(2)
+    df_rec_price_final_info['perc_change_rec_price'] = df_rec_price_final_info.perc_change_rec_price.round(2)
+
+
+    return df_rec_price_final_info
+%md
+## decision space
+DELTA_THRES_COMPETITION_LIST = [0.03, 0.04, 0.05]
+MAX_PRICE_DECREASE_GP_6_10_LIST = [0.02, 0.03]
+MAX_PRICE_INCREASE_SALES_DECLINE_LIST = [0.03, 0.04, 0.05]
+PRICE_CHANGE_LOWER_BOUND_LIST = [-0.06, -0.05, -0.04]
+PRICE_CHANGE_UPPER_BOUND_LIST = [0.07, 0.08, 0.09, 0.10]
+
+
+
+DECISION_SPACE_LIST = [DELTA_THRES_COMPETITION_LIST, MAX_PRICE_DECREASE_GP_6_10_LIST, MAX_PRICE_INCREASE_SALES_DECLINE_LIST, PRICE_CHANGE_LOWER_BOUND_LIST, PRICE_CHANGE_UPPER_BOUND_LIST]
+
+print(*DECISION_SPACE_LIST, sep='\n')
+# get recommended_price for all combinations
+
+base_df_cln = get_clean_merged_df()
+
+df_rec_price_master = []
+
+for index, params in enumerate(product(*DECISION_SPACE_LIST)):
+  print(f'Current Parameter List: {list(params)}')
+
+  df_rec_price = get_recommended_price(base_df_cln, params)
+
+  df_rec_price['parameter_set_idx'] = index
+  df_rec_price['parameter_set_val'] = str(list(params))
+
+  df_rec_price_master.append(df_rec_price)
+  print('\tDone.\n')
+# merge all combination results
+df_combined_master = pd.concat(df_rec_price_master, ignore_index=True)
+df_combined_master.head()
+def add_secondary_metrics(rec_price_df):
+
+    df = rec_price_df.copy()
+    
+    # Add secondary metrics to the DataFrame
+    df['elasticity'] = (df['beta_curr'] * df['current_price']) / df['current_qty']
+    df['qty_change'] = df['beta_curr'] * (df['recommended_price'] - df['current_price'])
+    df['expected_qty'] = df['current_qty'] + df['qty_change']
+    df['curr_sales'] = df['current_qty'] * df['current_price']
+    df['expected_sales'] = df['expected_qty'] * df['recommended_price']
+    df['incremental_sales'] = df['expected_sales'] - df['curr_sales']
+    df['curr_profit'] = df['curr_sales'] * df['gp_perc_3m']
+    df['curr_cost'] = df['curr_sales'] - df['curr_profit']
+    df['cost_per_unit'] = df['curr_cost'] / df['current_qty']
+    df['expected_cost'] = df['cost_per_unit'] * df['expected_qty']
+    df['expected_profit'] = df['expected_sales'] - df['expected_cost']
+    
+    return df
+# declare pilot mgs to include their metrics too
+PILOT_MG_LIST = ['ALL PURPOSE CLEANER' , 'WASHING UP', 'DISINFECTANTS']
+
+try:
+    df_final = add_secondary_metrics(df_combined_master)
+
+except Exception as e:
+    raise Exception(f"Error creating df_final: {str(e)}") from e
+
+parameter_idx_val_pairs = df_final[['parameter_set_idx', 'parameter_set_val']].drop_duplicates().values
+
+results = []
+
+for param_set in parameter_idx_val_pairs:
+    curr_params_idx, curr_params_val = param_set[0], param_set[1]
+    
+    # filter for the current param set
+    df_curr_results = df_final[df_final['parameter_set_val'] == curr_params_val]
+
+    # weekly incremental sales
+    inc_sales = df_curr_results['incremental_sales'].sum()
+
+    # annual incremental sales
+    inc_sales_annual = round(365 * (df_curr_results['incremental_sales'].sum()) / 7)
+    
+    inc_sales_perc = inc_sales / df_curr_results['curr_sales'].sum()
+
+    # # incremental profit perc (newly added)
+    # inc_profit_perc = (df_curr_results['expected_profit'].sum()/df_curr_results['curr_profit'].sum()) - 1
+
+    curr_gp_perc = df_curr_results['curr_profit'].sum() / df_curr_results['curr_sales'].sum()
+    exp_gp_perc = df_curr_results['expected_profit'].sum() / df_curr_results['expected_sales'].sum()
+
+    gp_gain = exp_gp_perc - curr_gp_perc
+
+    # Metrics for pilot material groups
+    df_pilot_mgs = df_curr_results[df_curr_results['material_group_name'].isin(PILOT_MG_LIST)]
+
+    inc_sales_annual_pilot_mgs = round(365 * (df_pilot_mgs['incremental_sales'].sum()) / 7)
+    inc_sales_perc_pilot_mgs = df_pilot_mgs['incremental_sales'].sum() / df_pilot_mgs['curr_sales'].sum()
+
+    # # incremental profit perc (newly added)
+    # inc_profit_perc_pilot_mgs = (df_pilot_mgs['expected_profit'].sum()/df_pilot_mgs['curr_profit'].sum()) - 1
+
+    curr_gp_perc_pilot_mgs = df_pilot_mgs['curr_profit'].sum() / df_pilot_mgs['curr_sales'].sum()
+    exp_gp_perc_pilot_mgs = df_pilot_mgs['expected_profit'].sum() / df_pilot_mgs['expected_sales'].sum()
+    gp_gain_pilot_mgs = exp_gp_perc_pilot_mgs - curr_gp_perc_pilot_mgs
+
+    results.append({
+        'parameter_set_idx': curr_params_idx,
+        'parameter_set_val': curr_params_val,
+        'inc_sales_annual': inc_sales_annual,
+        'inc_sales_perc': inc_sales_perc,
+        # 'inc_profit_perc': inc_profit_perc,
+        'curr_gp_perc': curr_gp_perc,
+        'exp_gp_perc': exp_gp_perc,
+        'gp_gain': gp_gain,
+        'inc_sales_annual_pilot_mgs': inc_sales_annual_pilot_mgs,
+        'inc_sales_perc_pilot_mgs': inc_sales_perc_pilot_mgs,
+        # 'inc_profit_perc_pilot_mgs': inc_profit_perc_pilot_mgs,
+        'curr_gp_perc_pilot_mgs': curr_gp_perc_pilot_mgs,
+        'exp_gp_perc_pilot_mgs': exp_gp_perc_pilot_mgs,
+        'gp_gain_pilot_mgs': gp_gain_pilot_mgs
+    })
+
+df_parameter_results = pd.DataFrame(results).round(4)
+df_parameter_results.head()
+# current results validation
+curr_params_val = [0.05, 0.02, 0.05, -0.05, 0.10]
+df_parameter_results[df_parameter_results.parameter_set_val == str(curr_params_val)]
+df_parameter_results.sort_values(['inc_sales_annual', 'inc_sales_perc', 'gp_gain'], ascending=[False, False, True]).display()
+# optimal summary metrics (idx = 2)
+df_parameter_results[df_parameter_results.parameter_set_idx == 2]
+%md
+## final price rec data
+optimal_param_idx = 2
+df_final_rec_results = df_final[df_final['parameter_set_idx'] == optimal_param_idx].copy().reset_index(drop=True)
+df_final_rec_results.head()
+# saving to analytics
+sdf_final_rec_results = spark.createDataFrame(df_final_rec_results)
+sdf_final_rec_results.write.format("delta").mode("overwrite").saveAsTable("analytics.pricing.final_rec_results_master")
+%md
+# Store Selection
+%md
+## general attrs
+query_store_metrics = """
+with store_attributes_cln as (
+select
+region_name,
+store_format,
+store_id,
+store_name,
+round(num_txn) as num_txn,
+round(sales) as sales,
+round(num_cust) as num_cust,
+round(abs) as abs,
+round(atv) as atv,
+round(hhc_sales_perc_dept,2) as hhc_sales_perc_dept,
+round(area_index,1) as area_index,
+distinct_cat_cnt as num_cat_top_80_sales,
+comp_density
+from dev.sandbox.ag_store_attributes
+where region_name in ('ABU DHABI', 'DUBAI')
+)
+
+select *
+from (
+    select
+    region_name,
+    store_format,
+    count(store_id) as num_stores,
+    sum(sales) as total_sales,
+    sum(sum(sales)) over(partition by region_name) as total_region_sales,
+    total_sales/total_region_sales as sales_perc
+    from store_attributes_cln
+    group by region_name, store_format
+    order by region_name, sales_perc
+)
+where store_format in ('EXPRESS', 'HYPERMARKET')
+
+-- select *
+-- from store_attributes_cln
+-- where store_format in ('EXPRESS', 'HYPERMARKET')
+-- order by region_name, store_format
+"""
+
+spark.sql(query_store_metrics).display()
+import pandas as pd
+pd.set_option('display.max_rows', None)
+
+query_store_hhc_contri = """
+with store_hhc_sales_contri as (
+select
+region_name,
+store_format,
+store_id,
+round(avg_monthly_sales, 2) as avg_monthly_sales,
+sum(avg_monthly_sales) over(partition by region_name, store_format) as total_monthly_sales_region_fmt,
+round(avg_monthly_sales/total_monthly_sales_region_fmt,4) as sales_contri_hhc
+from dev.sandbox.ag_store_grocery_non_food
+where category_name = 'HOUSEHOLD CLEANING'
+and store_format in ('EXPRESS', 'HYPERMARKET')
+and region_name in ('ABU DHABI', 'DUBAI')
+order by region_name, store_format
+)
+
+select region_name, store_format, store_id, avg_monthly_sales, sales_contri_hhc
+from store_hhc_sales_contri
+"""
+
+spark.sql(query_store_hhc_contri).toPandas()
+%md
+## poc mg based attrs
+%sql
+create or replace temp view store_selection_metrics_view as (
+
+with hhc_txn_data_raw as (
+select
+t3.region_name,
+t3.store_format,
+t1.store_id,
+t2.material_group_name,
+t2.category_name,
+t1.business_day,
+date_format(t1.business_day, 'yyyyMM') AS year_month,
+t1.transaction_id,
+t1.product_id as material_id,
+t1.amount,
+t1.quantity
+from gold.transaction.uae_pos_transactions t1
+join gold.material.material_master t2
+on t1.product_id = t2.material_id
+and t1.product_id in (select material_id 
+                      from gold.material.material_master
+                      where category_name = 'HOUSEHOLD CLEANING')
+and t1.business_day >= '2023-11-01' and t1.business_day <= '2024-10-31'
+join gold.store.store_master t3
+on t1.store_id = t3.store_id
+and upper(t3.region_name) in ('DUBAI','ABU DHABI')
+and upper(t3.store_format) in ('HYPERMARKET', 'EXPRESS')
+),
+
+mg_level_metrics as (
+select
+region_name,
+store_format,
+store_id,
+category_name,
+material_group_name,
+year_month,
+sum(amount) as total_mg_sales,
+sum(quantity) as total_mg_qty,
+count(distinct transaction_id) as num_txns
+from hhc_txn_data_raw
+group by region_name, store_format, store_id, category_name, material_group_name, year_month
+),
+
+poc_mg_contribution as (
+select
+region_name,
+store_format,
+store_id,
+total_category_sales,
+apc_sales,
+disinf_sales,
+washingup_sales,
+apc_cat_sales_contri,
+apc_disinf_cat_sales_contri,
+sum(apc_sales) over (partition by region_name, store_format) as total_apc_sales, --taking APC as POC MG
+sum(apc_sales+disinf_sales) over (partition by region_name, store_format) as total_apc_disinf_sales,
+--taking APC+DISINF as POC MG
+apc_sales/total_apc_sales as apc_region_format_sales_contri, -- taking APC as POC MG
+(apc_sales+disinf_sales)/total_apc_disinf_sales as apc_disinf_region_format_sales_contri
+
+from(
+    select region_name, store_format, store_id,
+    sum(total_mg_sales) as total_category_sales,
+    sum(case when material_group_name = 'ALL PURPOSE CLEANER' then total_mg_sales end) as apc_sales,
+    sum(case when material_group_name = 'DISINFECTANTS' then total_mg_sales end) as disinf_sales,
+    sum(case when material_group_name = 'WASHING UP' then total_mg_sales end) as washingup_sales,
+    apc_sales/total_category_sales as apc_cat_sales_contri, ---taking APC as the POC MG
+    (apc_sales+disinf_sales)/total_category_sales as apc_disinf_cat_sales_contri --taking APC+DISINF as POC MG
+    from mg_level_metrics
+    group by region_name, store_format, store_id)
+),
+
+cat_level_metrics as (
+select
+region_name,
+store_format,
+store_id,
+category_name,
+sum(amount)/count(distinct transaction_id) as atv,
+sum(quantity)/count(distinct transaction_id) as abs
+from hhc_txn_data_raw
+group by region_name, store_format, store_id, category_name
+),
+
+category_month_level_metrics as (
+select region_name, store_format, store_id, category_name, monthly_sales,
+sum(monthly_sales) over (partition by region_name, store_format) as monthly_sales_region_format,
+monthly_sales/monthly_sales_region_format as hhc_sales_contri
+from(
+    select
+    region_name,
+    store_format,
+    store_id,
+    category_name,
+    sum(total_mg_sales)/count(distinct year_month) as monthly_sales
+    from mg_level_metrics
+    group by region_name, store_format, store_id, category_name)
+)
+
+select
+t1.region_name,
+t1.store_format,
+t1.store_id,
+t1.category_name,
+t1.monthly_sales,
+t1.monthly_sales_region_format,
+t1.hhc_sales_contri,
+t2.atv as category_atv,
+t2.abs as category_abs,
+t3.total_category_sales,
+t3.apc_sales,
+t3.disinf_sales,
+t3.washingup_sales,
+t3.apc_cat_sales_contri,
+t3.apc_disinf_cat_sales_contri,
+t3.total_apc_sales,
+t3.total_apc_disinf_sales,
+t3.apc_region_format_sales_contri,
+t3.apc_disinf_region_format_sales_contri
+
+from category_month_level_metrics t1
+join cat_level_metrics t2
+on t1.store_id = t2.store_id
+join poc_mg_contribution t3
+on t1.store_id = t3.store_id
+
+);
+df_store_selection_metrics = spark.sql("""select * from store_selection_metrics_view""").toPandas()
+
+df_store_selection_metrics.head()
+df_store_selection_metrics_2 = df_store_selection_metrics.round(3)
+
+df_store_selection_metrics_2.head()
+%md
+# Substitute SKU V1
+%md
+## base data
+POC_MG_LIST = ['ALL PURPOSE CLEANER', 'DISINFECTANTS', 'WASHING UP']
+
+df_poc_mg_mds = spark.sql(f"""select * from analytics.pricing.hhc_mds_master
+                              where material_group_name in {tuple(POC_MG_LIST)}""")
+                              
+pdf_poc_mg_mds = df_poc_mg_mds.toPandas()
+
+pdf_poc_mg_mds.display()
+%md
+## top neg corr sku
+def get_top_negative_corr(df):
+
+    if 'quantity' not in df.columns:
+        raise ValueError("The dataframe must contain a 'quantity' column.")
+
+    relevant_columns = ['quantity'] + [col for col in df.columns if col.startswith('price_ratio_p')]
+
+    if len(relevant_columns) == 1:  # Only 'quantity' exists
+        raise ValueError("No columns starting with 'price_ratio_p' found in the dataframe.")
+
+    
+    subset_df = df[relevant_columns].copy()
+
+    # Compute correlations with 'quantity' and exclude 'quantity' itself
+    corr_with_quantity = subset_df.corr().loc[:, 'quantity']
+    corr_with_quantity = corr_with_quantity.drop(labels=['quantity']).sort_values()
+
+
+    # Get the column with the most negative correlation
+    top_negative_corr_col = corr_with_quantity.index[0]
+    top_negative_corr_val = corr_with_quantity.iloc[0]
+
+    return top_negative_corr_col, top_negative_corr_val
+%md
+## get all substitute data
+import pandas as pd
+
+# getting the target substitute info for all SKUs
+results = []
+
+sku_region_pairs = pdf_poc_mg_mds[['material_group_name', 'demand_group', 'material_id', 'region_name']].drop_duplicates()
+
+for _, row in sku_region_pairs.iterrows():
+
+    target_sku_id = row['material_id']
+    region_name = row['region_name']
+    demand_group = row['demand_group']
+    material_group_name = row['material_group_name']
+
+    df_sku_mds = pdf_poc_mg_mds[
+        (pdf_poc_mg_mds['material_id'] == target_sku_id) & 
+        (pdf_poc_mg_mds['region_name'] == region_name)
+    ].copy()
+
+    self_identifier = df_sku_mds['material_proxy_identifier'].iloc[0]
+    df_sku_mds.drop(columns=[f'price_ratio_{self_identifier}'], inplace=True, errors='ignore')
+
+    try:
+        top_interaction_col, corr_val = get_top_negative_corr(df_sku_mds)
+    except Exception as e:
+        top_interaction_col, corr_val = None, None
+
+
+    results.append({
+        'target_sku_id': target_sku_id,
+        'region_name': region_name,
+        'top_interaction_col': top_interaction_col,
+        'material_proxy_identifier': top_interaction_col.replace('price_ratio_', ''),
+        'corr_val': corr_val,
+        'demand_group': demand_group,
+        'material_group_name': material_group_name
+    })
+
+
+df_target_substitute_info = pd.DataFrame(results)
+
+# final DataFrame
+print(df_target_substitute_info.shape)
+df_target_substitute_info.sort_values(by='target_sku_id').head()
+%md
+## final merged info
+query_identifier_mapping = """
+with sku_proxy_identifiers as (
+select distinct material_group_name, demand_group, material_id, material_proxy_identifier
+from analytics.pricing.hhc_mds_master
+where material_group_name in ('ALL PURPOSE CLEANER', 'DISINFECTANTS', 'WASHING UP')
+order by material_group_name, demand_group, material_proxy_identifier
+)
+
+select *
+from sku_proxy_identifiers
+
+"""
+
+df_identifier_mapping = spark.sql(query_identifier_mapping).toPandas()
+
+print(df_identifier_mapping.shape)
+
+df_identifier_mapping.head()
+# final merged info
+df_target_substitute_merged = df_target_substitute_info.merge(df_identifier_mapping, on=['material_group_name', 'demand_group', 'material_proxy_identifier'], how='inner').rename(columns={'material_id': 'substitute_sku_id'})
+
+if sku_region_pairs.shape[0] != df_target_substitute_merged.shape[0]:
+  raise Exception("The number of rows in the source and target DataFrames do not match.")
+else:
+  print("Validation Success: The number of rows in the source and target DataFrames match.")
+
+df_target_substitute_merged.reset_index(drop=True).head()
+%md
+## price index calculation
+# getting price and GP information (current and recommended)
+df_price_rec_info = spark.table("analytics.pricing.final_rec_results_master").toPandas()
+
+rec_price_cols = ['material_id', 'region_name', 'current_price', 'recommended_price', 'gp_perc_3m']
+
+poc_mg_list = ['ALL PURPOSE CLEANER', 'DISINFECTANTS', 'WASHING UP']
+
+df_rec_price_info_poc = df_price_rec_info[df_price_rec_info['material_group_name'].isin(poc_mg_list)][rec_price_cols].copy()
+
+
+
+# merge substitute mapping table and price info df
+df_sku_price_index_info = df_target_substitute_merged.merge(
+    df_rec_price_info_poc.rename(columns={"material_id": "target_sku_id", "current_price": "target_current_price", "recommended_price": "target_recommended_price", "gp_perc_3m": "target_gp_perc_3m"}),
+    on=["target_sku_id", "region_name"],
+    how="left"
+).merge(
+    df_rec_price_info_poc.rename(columns={"material_id": "substitute_sku_id", "current_price": "substitute_current_price", "recommended_price": "substitute_recommended_price", "gp_perc_3m": "substitute_gp_perc_3m"}),
+    on=["substitute_sku_id", "region_name"],
+    how="left"
+)
+
+
+# calculate price_index_pre and price_index_post
+df_sku_price_index_info["price_index_pre"] = df_sku_price_index_info["target_current_price"] / df_sku_price_index_info["substitute_current_price"]
+df_sku_price_index_info["price_index_post"] = df_sku_price_index_info["target_recommended_price"] / df_sku_price_index_info["substitute_recommended_price"]
+
+
+
+# defining final col set
+FINAL_COL_SET = ["material_group_name", "demand_group", "region_name", "target_sku_id", "substitute_sku_id", "price_index_pre", "price_index_post", "corr_val", "target_gp_perc_3m", "substitute_gp_perc_3m"]
+
+df_sku_price_index_info = df_sku_price_index_info[FINAL_COL_SET]
+
+df_sku_price_index_info.head()
+%md
+## add interaction strength
+import pandas as pd
+import numpy as np
+
+
+# create a mask for corr_val <= -0.25
+mask = df_sku_price_index_info['corr_val'] <= -0.25
+
+
+percentiles = (
+    df_sku_price_index_info[mask]
+    .groupby(['region_name', 'material_group_name', 'demand_group'])['corr_val']
+    .quantile([0.25, 0.75])
+    .unstack(level=-1)
+    .rename(columns={0.25: 'corr_val_25th', 0.75: 'corr_val_75th'})
+    .reset_index()
+)
+
+
+df_merged = df_sku_price_index_info.merge(
+    percentiles,
+    on=['region_name', 'material_group_name', 'demand_group'],
+    how='left'
+)
+
+
+# initialize 'interaction_strength' column with default value 'weak'
+df_merged['interaction_strength'] = 'weak'
+
+
+# set 'insignificant' where corr_val > -0.25
+df_merged.loc[df_merged['corr_val'] > -0.25, 'interaction_strength'] = 'insignificant'
+
+
+condition = (
+    (df_merged['corr_val'] <= -0.25) &
+    (~df_merged['corr_val_25th'].isna()) &
+    (~df_merged['corr_val_75th'].isna())
+)
+
+
+df_merged.loc[
+    condition & (df_merged['corr_val'] <= df_merged['corr_val_25th']),
+    'interaction_strength'
+] = 'high'
+
+
+
+df_merged.loc[
+    condition &
+    (df_merged['corr_val'] > df_merged['corr_val_25th']) &
+    (df_merged['corr_val'] <= df_merged['corr_val_75th']),
+    'interaction_strength'
+] = 'moderate'
+
+
+df_final_interaction = df_merged.drop(columns=['corr_val_25th', 'corr_val_75th'])
+
+df_final_interaction[['price_index_pre', 'price_index_post', 'corr_val']] = df_final_interaction[['price_index_pre', 'price_index_post', 'corr_val']].round(2)
+
+
+df_final_interaction['price_index_delta'] = df_final_interaction['price_index_post'] - df_final_interaction['price_index_pre']
+
+
+df_final_interaction['relative_price_movement'] = np.where(df_final_interaction['price_index_delta'] < 0, "getting cheaper", np.where(df_final_interaction['price_index_delta'] > 0, "getting expensive", "no change"))
+
+
+df_final_interaction['price_index_delta_abs'] = df_final_interaction['price_index_delta'].abs()
+
+df_final_interaction.head()
+%md
+## final poc filtering
+POC_REGION_LIST = ['ABU DHABI', 'DUBAI']
+
+POC_MG_LIST = ['ALL PURPOSE CLEANER', 'DISINFECTANTS']
+
+df_final_interaction_poc = df_final_interaction[(df_final_interaction.region_name.isin(POC_REGION_LIST))&(df_final_interaction.material_group_name.isin(POC_MG_LIST))].copy()
+
+print(f'Shape of the final POC df: {df_final_interaction_poc.shape}')
+
+df_final_interaction_poc.head()
+%md
+# Substitute SKU V2
+%md
+## base attr data
+query_sku_attrs = """
+select
+material_group_name, material_id, material_name, avg_unit_sales_price,
+content, content_ordinal, brand, form, strength, target_surface
+from analytics.pricing.hhc_cluster_sku_info_remapped
+where material_group_name in ('DISINFECTANTS', 'ALL PURPOSE CLEANER')
+and lower(form) in ('gel', 'liquid') --- account for 99% of the SKUs in a given MG
+"""
+
+df_sku_attrs = spark.sql(query_sku_attrs).toPandas()
+
+df_sku_attrs.display()
+%md
+## attr similarity score
+import pandas as pd
+import numpy as np
+
+def calculate_similarity(df_sku_attrs, price_delta_threshold=0.5, weights=None):
+
+    # Default weights if none are provided
+    if weights is None:
+        weights = {
+            'avg_unit_sales_price': 0.2,
+            'content_ordinal': 0.15,
+            'brand': 0.15,
+            'strength': 0.25,
+            'target_surface': 0.25
+        }
+
+    # Ensure the weights sum to 1
+    total_weight = sum(weights.values())
+    weights = {k: v / total_weight for k, v in weights.items()}
+
+    # List to store results
+    results = []
+
+    # Get max difference for content_ordinal normalization
+    max_content_diff = df_sku_attrs['content_ordinal'].max() - df_sku_attrs['content_ordinal'].min()
+
+    # Iterate over each target SKU
+    for idx, target_row in df_sku_attrs.iterrows():
+        target_sku_id = target_row['material_id']
+        target_form = target_row['form']
+        target_price = target_row['avg_unit_sales_price']
+
+        # First Pass Filter: Same 'form'
+        df_same_form = df_sku_attrs[df_sku_attrs['form'] == target_form]
+
+        # Price Band Filtering: within price_delta_threshold
+        price_lower = target_price * (1 - price_delta_threshold)
+        price_upper = target_price * (1 + price_delta_threshold)
+        df_price_band = df_same_form[
+            (df_same_form['avg_unit_sales_price'] >= price_lower) &
+            (df_same_form['avg_unit_sales_price'] <= price_upper)
+        ]
+
+        # Remove the target SKU from candidates
+        df_price_band = df_price_band[df_price_band['material_id'] != target_sku_id]
+
+        # Calculate similarity scores for each candidate
+        for _, candidate_row in df_price_band.iterrows():
+            candidate_sku_id = candidate_row['material_id']
+
+            # Initialize similarity score
+            similarity_score = 0
+
+            # avg_unit_sales_price similarity
+            price_diff = abs(candidate_row['avg_unit_sales_price'] - target_row['avg_unit_sales_price'])
+            price_similarity = 1 - (price_diff / target_row['avg_unit_sales_price'])
+            price_similarity = max(0, price_similarity)  # Ensure non-negative
+            similarity_score += weights['avg_unit_sales_price'] * price_similarity
+
+            # content_ordinal similarity
+            content_diff = abs(candidate_row['content_ordinal'] - target_row['content_ordinal'])
+            content_similarity = 1 - (content_diff / max_content_diff) if max_content_diff != 0 else 1
+            similarity_score += weights['content_ordinal'] * content_similarity
+
+            # brand similarity
+            brand_similarity = 1 if candidate_row['brand'] == target_row['brand'] else 0
+            similarity_score += weights['brand'] * brand_similarity
+
+            # strength similarity
+            strength_similarity = 1 if candidate_row['strength'] == target_row['strength'] else 0
+            similarity_score += weights['strength'] * strength_similarity
+
+            # target_surface similarity
+            surface_similarity = 1 if candidate_row['target_surface'] == target_row['target_surface'] else 0
+            similarity_score += weights['target_surface'] * surface_similarity
+
+            # Append results
+            results.append({
+                'target_sku_id': target_sku_id,
+                'candidate_substitute_sku_id': candidate_sku_id,
+                'form': target_form,
+                'similarity_score': similarity_score
+            })
+
+    # Create the final DataFrame
+    df_candidate_substitutes = pd.DataFrame(results)
+
+    # Sort the candidates for each target SKU by similarity score
+    df_candidate_substitutes = df_candidate_substitutes.sort_values(
+        by=['target_sku_id', 'similarity_score'],
+        ascending=[True, False]
+    )
+
+    return df_candidate_substitutes
+# preparaing candidate subsititutes df
+
+df_candidate_substitutes = calculate_similarity(df_sku_attrs)
+
+material_id_to_name = df_sku_attrs.set_index('material_id')['material_name']
+
+df_candidate_substitutes['target_material_name'] = df_candidate_substitutes['target_sku_id'].map(material_id_to_name)
+df_candidate_substitutes['candidate_material_name'] = df_candidate_substitutes['candidate_substitute_sku_id'].map(material_id_to_name)
+
+df_candidate_substitutes = df_candidate_substitutes.reset_index(drop=True)
+
+# cast both sku_id to string
+df_candidate_substitutes['target_sku_id'] = df_candidate_substitutes['target_sku_id'].astype(str)
+df_candidate_substitutes['candidate_substitute_sku_id'] = df_candidate_substitutes['candidate_substitute_sku_id'].astype(str)
+
+df_candidate_substitutes.display()
+%md
+## demand transfer evidence
+# get weekly sales info for the POC MGs and POC Regions
+
+query_weekly_sales_info = """
+select material_group_name, region_name, material_id, material_name, week_number, quantity, avg_unit_price
+from analytics.pricing.hhc_mds_master
+where material_group_name in ('DISINFECTANTS', 'ALL PURPOSE CLEANER')
+and region_name in ('DUBAI', 'ABU DHABI')
+"""
+
+df_weekly_sales_info = spark.sql(query_weekly_sales_info).toPandas()
+
+df_weekly_sales_info['material_id'] = df_weekly_sales_info['material_id'].astype(str)
+
+df_weekly_sales_info.display()
+import pandas as pd
+import numpy as np
+from scipy.stats import pearsonr
+
+def demand_transfer_evidence(
+    df_weekly_sales_info,
+    df_candidate_substitutes,
+    material_group_name_filter):
+
+    if material_group_name_filter is None:
+        raise ValueError("Material Group Name Missing!!")
+
+    df_weekly_sales_info = df_weekly_sales_info[
+        df_weekly_sales_info['material_group_name'] == material_group_name_filter]
+    
+    print(f'Preparing data for {material_group_name_filter}')
+
+    material_names = df_weekly_sales_info[['material_id', 'material_name']].drop_duplicates()
+    material_id_to_name = material_names.set_index('material_id')['material_name'].to_dict()
+
+    # Initialize list to collect results
+    results = []
+
+    # unique regions
+    regions = df_weekly_sales_info['region_name'].unique()
+
+    for region in regions:
+
+        df_region_sales = df_weekly_sales_info[df_weekly_sales_info['region_name'] == region]
+
+        df_quantity = df_region_sales.pivot(index='week_number', columns='material_id', values='quantity')
+        df_price = df_region_sales.pivot(index='week_number', columns='material_id', values='avg_unit_price')
+
+        print(f'\t Region: {region}, {df_quantity.shape}')
+
+        # Get list of target-candidate pairs
+        pairs = df_candidate_substitutes[['target_sku_id', 'candidate_substitute_sku_id', 'similarity_score']]
+
+        pairs = pairs.drop_duplicates()
+
+        # Iterate over each target-candidate pair
+        for _, row in pairs.iterrows():
+
+            target_sku = row['target_sku_id']
+            candidate_sku = row['candidate_substitute_sku_id']
+            similarity_score = row['similarity_score']
+
+            # Check if both SKUs are present in the data
+            if (target_sku in df_quantity.columns) and (candidate_sku in df_quantity.columns):
+
+                # Prepare time series data
+                target_price = df_price[target_sku]
+                candidate_price = df_price[candidate_sku]
+                target_quantity = df_quantity[target_sku]
+                candidate_quantity = df_quantity[candidate_sku]
+
+                # Drop weeks where prices are zero or NaN to avoid division errors
+                valid_weeks = target_price.replace([np.inf, -np.inf], np.nan).dropna().index.intersection(
+                    candidate_price.replace([np.inf, -np.inf], np.nan).dropna().index
+                )
+
+                target_price = target_price.loc[valid_weeks]
+                candidate_price = candidate_price.loc[valid_weeks]
+                target_quantity = target_quantity.loc[valid_weeks]
+                candidate_quantity = candidate_quantity.loc[valid_weeks]
+
+                # Calculate Relative Price Ratio (RPR)
+                with np.errstate(divide='ignore', invalid='ignore'):
+                    rpr = target_price / candidate_price
+
+                # Remove infinite and NaN values from RPR
+                rpr = rpr.replace([np.inf, -np.inf], np.nan).dropna()
+
+                # Align the series
+                common_weeks = rpr.index.intersection(target_quantity.index).intersection(candidate_quantity.index)
+                rpr = rpr.loc[common_weeks]
+                target_quantity = target_quantity.loc[common_weeks]
+                candidate_quantity = candidate_quantity.loc[common_weeks]
+
+                # Calculate Week-over-Week Qty Changes
+                delta_q_candidate = candidate_quantity.diff()
+                delta_q_target = target_quantity.diff()
+
+                # Remove the first week as diff() results in NaN
+                rpr = rpr[1:]
+                delta_q_candidate = delta_q_candidate[1:]
+                delta_q_target = delta_q_target[1:]
+
+                # Ensure all series are aligned
+                valid_index = rpr.index.intersection(delta_q_candidate.index).intersection(delta_q_target.index)
+                rpr = rpr.loc[valid_index]
+                delta_q_candidate = delta_q_candidate.loc[valid_index]
+                delta_q_target = delta_q_target.loc[valid_index]
+
+                # Check if there are enough data points
+                if len(rpr) >= 2:
+                    # Calculate Pearson correlation
+                    corr_value, p_value = pearsonr(rpr, delta_q_candidate)
+
+                    # Determine correlation strength
+                    corr_abs = abs(corr_value)
+                    if corr_abs >= 0.7:
+                        corr_strength = 'Strong'
+                    elif corr_abs >= 0.4:
+                        corr_strength = 'Moderate'
+                    else:
+                        corr_strength = 'Weak'
+
+                    # Determine significance
+                    significance = 'Significant' if p_value < 0.05 else 'Insignificant'
+
+                    # Append results
+                    results.append({
+                        'material_group_name': material_group_name_filter,
+                        'target_sku_id': target_sku,
+                        'candidate_substitute_sku_id': candidate_sku,
+                        'similarity_score': similarity_score,
+                        'region_name': region,
+                        'corr_val': corr_value,
+                        'corr_strength': corr_strength,
+                        'corr_significance': significance
+                    })
+
+    # Create the final DataFrame
+    df_demand_transfer = pd.DataFrame(results)
+
+    # Add material names
+    df_demand_transfer['target_material_name'] = df_demand_transfer['target_sku_id'].map(material_id_to_name)
+    df_demand_transfer['candidate_material_name'] = df_demand_transfer['candidate_substitute_sku_id'].map(material_id_to_name)
+
+
+    df_demand_transfer = df_demand_transfer[[
+        'material_group_name', 'target_sku_id', 'target_material_name',
+        'candidate_substitute_sku_id', 'candidate_material_name',
+        'similarity_score', 'region_name', 'corr_val',
+        'corr_strength', 'corr_significance'
+    ]]
+
+    return df_demand_transfer
+
+
+MG_LIST = ['DISINFECTANTS', 'ALL PURPOSE CLEANER']
+
+df_demand_transfer_master = pd.DataFrame()
+
+for material_group_name in MG_LIST:
+    df_demand_transfer = demand_transfer_evidence(
+        df_weekly_sales_info, 
+        df_candidate_substitutes, 
+        material_group_name_filter=material_group_name
+    )
+    df_demand_transfer_master = pd.concat([df_demand_transfer_master, df_demand_transfer], ignore_index=True)
+
+df_demand_transfer_master.display()
+sdf_demand_transfer_master = spark.createDataFrame(df_demand_transfer_master)
+sdf_demand_transfer_master.createOrReplaceTempView('demand_transfer_master_view')
+# FINAL SELECTION LOGIC
+
+# for a given target SKUi
+# filter:
+# corr_significance = 'Significant' and corr_val > 0
+# corr_val in corr_val_p_25
+# select the SKUj (candidate) with the highest similarity score
+
+query_final_substitute_info = """
+
+with significant_evidence_sku_pairs as (
+select *
+from demand_transfer_master_view
+where corr_val > 0
+and corr_significance = 'Significant'
+)
+
+select *
+from(
+    select
+    material_group_name,
+    region_name,
+    target_sku_id,
+    candidate_substitute_sku_id,
+    target_material_name,
+    candidate_material_name,
+    similarity_score,
+    corr_val,
+    corr_val_p_75,
+    row_number() over (partition by material_group_name, region_name, target_sku_id order by similarity_score desc) as similarity_rank
+    from(
+        select *, percentile(corr_val, 0.75) over (partition by material_group_name, region_name, target_sku_id) as corr_val_p_75
+        from significant_evidence_sku_pairs
+        )
+    where corr_val >= corr_val_p_75
+)
+where similarity_rank = 1
+
+"""
+
+df_substitute_info = spark.sql(query_final_substitute_info).toPandas()
+
+FINAL_COLS = ['material_group_name', 'region_name', 'target_sku_id', 'candidate_substitute_sku_id', 'target_material_name', 'candidate_material_name', 'similarity_score', 'corr_val']
+
+df_substitute_info = df_substitute_info[FINAL_COLS]
+
+df_substitute_info = df_substitute_info.round(3)
+
+# renaming columns
+df_substitute_info = df_substitute_info.rename(columns={'candidate_substitute_sku_id': 'substitute_sku_id', 'candidate_material_name': 'substitute_material_name'})
+
+print(f'Shape of the output df: {df_substitute_info.shape}')
+df_substitute_info.head()
+df_substitute_info.shape
+%md
+## price index calculation
+# getting price and GP information (current and recommended)
+# there are NO NULLS in the 'df_price_rec_info' dataframe
+
+df_price_rec_info = spark.table("analytics.pricing.final_rec_results_master").toPandas()
+
+rec_price_cols = ['material_id', 'region_name', 'current_price', 'recommended_price', 'gp_perc_3m']
+
+poc_mg_list = ['ALL PURPOSE CLEANER', 'DISINFECTANTS']
+poc_region_list = ['ABU DHABI', 'DUBAI']
+
+df_rec_price_info_poc = df_price_rec_info[(df_price_rec_info['material_group_name'].isin(poc_mg_list)) & (df_price_rec_info['region_name'].isin(poc_region_list))][rec_price_cols].copy()
+
+# prepare the SKU count dict in each MG (to be sued for validation)
+mg_sku_count_dict = df_price_rec_info[df_price_rec_info['material_group_name'].isin(poc_mg_list)].groupby('material_group_name').agg({'material_id':'nunique'}).to_dict()['material_id']
+
+
+# merge substitute mapping table and price info df
+df_sku_price_index_info = df_substitute_info.merge(
+    df_rec_price_info_poc.rename(columns={"material_id": "target_sku_id", "current_price": "target_current_price", "recommended_price": "target_recommended_price", "gp_perc_3m": "target_gp_perc_3m"}),
+    on=["target_sku_id", "region_name"],
+    how="inner"
+).merge(
+    df_rec_price_info_poc.rename(columns={"material_id": "substitute_sku_id", "current_price": "substitute_current_price", "recommended_price": "substitute_recommended_price", "gp_perc_3m": "substitute_gp_perc_3m"}),
+    on=["substitute_sku_id", "region_name"],
+    how="inner"
+)
+
+
+# calculate price_index_pre and price_index_post
+df_sku_price_index_info["price_index_pre"] = df_sku_price_index_info["target_current_price"] / df_sku_price_index_info["substitute_current_price"]
+df_sku_price_index_info["price_index_post"] = df_sku_price_index_info["target_recommended_price"] / df_sku_price_index_info["substitute_recommended_price"]
+
+
+
+# defining final col set
+FINAL_COL_SET = ["material_group_name", "region_name", "target_sku_id", "substitute_sku_id", "target_material_name", "substitute_material_name", "price_index_pre", "price_index_post", "target_gp_perc_3m", "substitute_gp_perc_3m", "similarity_score", "corr_val"]
+
+
+df_sku_price_index_info = df_sku_price_index_info[FINAL_COL_SET]
+
+df_sku_price_index_info = df_sku_price_index_info.rename(columns={"target_sku_id": "material_id", "substitute_sku_id": "substitute_material_id", "target_material_name": "material_name", "target_gp_perc_3m": "gp_perc_3m"})
+
+mg_sku_count_dict_final = df_sku_price_index_info.groupby('material_group_name').agg({'material_id':'nunique'}).to_dict()['material_id']
+
+print(f'Shape of the output df: {df_sku_price_index_info.shape}')
+sku_substitute_price_index_info = df_sku_price_index_info.copy()
+sku_substitute_price_index_info.head()
+%md
+# Data Refresh
+for current price update and respective price delta checks for the rec sheet to be shared with business
+%sql
+with apc_sku_curr_rec_info as (
+select
+category_name,
+material_group_name,
+demand_group,
+material_id,
+region_name,
+current_price,
+competitor_price_adj as competitor_price,
+recommended_price,
+perc_change_price as perc_change_model_rec_price,
+perc_change_rec_price
+from analytics.pricing.final_rec_results_master
+where material_group_name in ('ALL PURPOSE CLEANER', 'DISINFECTANTS')
+and region_name in  ('DUBAI', 'ABU DHABI')
+)
+
+select material_group_name, count(*) as num_skus
+from apc_sku_curr_rec_info
+group by material_group_name
+%sql
+drop table if exists dev.sandbox.pg_poc_sku_rec_base_data_refreshed;
+
+create table dev.sandbox.pg_poc_sku_rec_base_data_refreshed as (
+with apc_sku_curr_rec_info as (
+select
+category_name,
+material_group_name,
+demand_group,
+material_id,
+region_name,
+current_price,
+competitor_price_adj as competitor_price,
+recommended_price,
+perc_change_price as perc_change_model_rec_price,
+perc_change_rec_price
+from analytics.pricing.final_rec_results_master
+where material_group_name in ('ALL PURPOSE CLEANER', 'DISINFECTANTS')
+and region_name in  ('DUBAI', 'ABU DHABI')
+),
+
+trans_data AS (
+    SELECT 
+        t1.transaction_id, t1.transaction_date, t1.customer_id, t1.business_day, t1.product_id,
+        t1.quantity, t1.amount, t2.material_group_name,
+        t2.category_id, t2.category_name, t2.department_name, t2.department_id, t2.material_name,
+        t3.store_name, t3.region_name,
+        CASE 
+            WHEN t2.department_id BETWEEN 1 AND 13 THEN 'SM'
+            ELSE 'Non-SM'
+        END AS supermarket_flag
+    FROM gold.transaction.uae_pos_transactions t1
+    JOIN gold.material.material_master t2 ON t1.product_id = t2.material_id
+    JOIN gold.store.store_master t3 ON t1.store_id = t3.store_id
+    WHERE t1.business_day between '2025-02-01' and '2025-02-28'
+      AND ROUND(t1.amount, 2) > 0
+      AND t1.quantity > 0
+      AND t1.transaction_type IN ('SALE', 'SELL_MEDIA')
+      AND t2.department_name NOT IN (
+          'CHARITY', 'FASHION LIFESTYLE', 'IREAD', 'OVER HEADS', 
+          'PROJECT OVERHEADS', 'SERVICE', 'TENANTS'
+      )
+      AND t2.department_id IS NOT NULL
+      AND t2.category_id IS NOT NULL
+      AND t2.material_group_name in ('ALL PURPOSE CLEANER', 'DISINFECTANTS')
+      AND t3.region_name in  ('DUBAI', 'ABU DHABI')
+)
+
+
+select t1.*,
+t2.current_price_new,
+t2.material_name,
+case when round(abs(t1.current_price-t2.current_price_new),1) >= 0.5 then 1 else 0
+     end as price_changed_flag, -- to check if price of the given SKU changed since Aug'2024
+
+t2.current_price_new/t1.current_price-1 as perc_delta_curr_price,
+
+case when t3.regular_pack_flag = 'Regular' then 0 else 1 end as offer_pack_flag
+from apc_sku_curr_rec_info t1
+join (
+    select
+    region_name,
+    product_id,
+    material_name,
+    sum(amount)/sum(quantity) as current_price_new
+    from trans_data
+    group by region_name, product_id, material_name
+    ) t2
+    on t1.region_name = t2.region_name
+    and t1.material_id = t2.product_id
+
+join analytics.pricing.hhc_cluster_sku_info_remapped t3
+    on t1.material_id = t3.material_id
+
+)
+%sql
+-- offer pack sku sales contribution
+select material_group_name, regular_pack_flag, count(material_id) as num_skus, sum(mg_sales_contri) as mg_sales_contri
+from analytics.pricing.hhc_cluster_sku_info_remapped
+where material_group_name in ('ALL PURPOSE CLEANER', 'DISINFECTANTS')
+and weight_scheme = 'w1'
+group by material_group_name, regular_pack_flag
+order by material_group_name, regular_pack_flag
+%sql
+select
+material_group_name,
+count(*) as num_region_sku_pairs,
+count(distinct material_id) as num_skus,
+sum(case when price_changed_flag = 1 then 1 else 0 end) as num_price_changes,
+num_price_changes/num_region_sku_pairs as change_perc,
+sum(case when price_changed_flag = 1 and perc_change_rec_price*perc_delta_curr_price > 0 then 1 else 0 end) as num_favoured_changes, num_favoured_changes/num_price_changes as favoured_change_perc
+from dev.sandbox.pg_poc_sku_rec_base_data_refreshed
+where offer_pack_flag = 0
+and region_name = 'DUBAI'
+group by material_group_name
+query_po_curr_price_refresh_dxb = """
+select *
+from dev.sandbox.pg_poc_sku_rec_base_data_refreshed
+where offer_pack_flag = 0 and region_name = 'DUBAI'
+"""
+
+pdf_data_refresh_dxb = spark.sql(query_po_curr_price_refresh_dxb).toPandas()
+pdf_data_refresh_dxb.head()
+pdf_data_refresh_dxb.material_id.nunique()
+%md
+# file saves
+# %python
+
+# import pandas as pd
+# import requests
+# from google.oauth2 import service_account
+# from googleapiclient.discovery import build
+# from googleapiclient.http import MediaIoBaseUpload
+# from io import BytesIO
+
+
+# # --------------------------------------------------------
+# # Assigning the source DataFrame to be exported to var 'source_df'
+# source_df = pdf_data_refresh_dxb.copy()
+
+# # Share the file with personal email
+# user_email = 'pyush25gpt@gmail.com'
+
+# # Output Filename
+
+# OUTPUT_FILE_NAME = 'po_poc_price_refresh_data_dubai.csv'
+# # --------------------------------------------------------
+
+
+# # URL to the service account credentials file on Google Drive
+# CREDS_FILE_ID = '136mbHGvmasRscEblZJVOK9cXnEU94h3F'
+# credentials_url = f'https://drive.google.com/uc?export=download&id={CREDS_FILE_ID}'
+
+# # Download the credentials file
+# response = requests.get(credentials_url)
+# if response.status_code == 200:
+#     with open('credentials.json', 'wb') as f:
+#         f.write(response.content)
+# else:
+#     print(f"Failed to download credentials file. Status code: {response.status_code}")
+
+# # Authenticate using the downloaded service account credentials
+# SERVICE_ACCOUNT_FILE = 'credentials.json'
+# SCOPES = ['https://www.googleapis.com/auth/drive.file']
+# credentials = service_account.Credentials.from_service_account_file(
+#     SERVICE_ACCOUNT_FILE, scopes=SCOPES)
+
+# # Build the Drive API client
+# service = build('drive', 'v3', credentials=credentials)
+
+
+# # Convert DataFrame to CSV and store it in a BytesIO object
+# csv_buffer = BytesIO()
+# source_df.to_csv(csv_buffer, index=False)
+# csv_buffer.seek(0)
+
+
+# file_metadata = {
+#     'name': OUTPUT_FILE_NAME,
+#     'mimeType': 'application/vnd.google-apps.spreadsheet'
+# }
+
+# # Media file upload using BytesIO object
+# media = MediaIoBaseUpload(csv_buffer, mimetype='text/csv', resumable=True)
+
+# # Upload the file to Google Drive
+# file = service.files().create(body=file_metadata, media_body=media, fields='id').execute()
+
+# print(f"File uploaded successfully. File ID: {file.get('id')}")
+
+
+# # Get and print file metadata
+# file_id = file.get('id')
+# file_metadata = service.files().get(fileId=file_id, fields='id, name, mimeType, parents, owners').execute()
+# print(f"File name: {file_metadata['name']}")
+
+
+# # Function to share the file
+# def share_file(service, file_id, email):
+#     permission = {
+#         'type': 'user',
+#         'role': 'writer',
+#         'emailAddress': email
+#     }
+#     try:
+#         service.permissions().create(fileId=file_id, body=permission).execute()
+#         print(f"File shared successfully with {email}")
+#     except Exception as e:
+#         print(f"Error sharing file: {str(e)}")
+
+
+
+# share_file(service, file_id, email=user_email)
+
+# # List the 3 most recent files in the Drive
+# results = service.files().list(
+#     pageSize=3, 
+#     orderBy="modifiedTime desc", 
+#     fields="files(id, name, modifiedTime)"
+# ).execute()
+# items = results.get('files', [])
+
+# if not items:
+#     print('No files found.')
+# else:
+#     print('3 most recent files:')
+#     for item in items:
+#         print(f"{item['name']} (ID: {item['id']}, Modified: {item['modifiedTime']})")

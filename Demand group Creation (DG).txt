@@ -1,0 +1,389 @@
+%md
+# Imports
+import matplotlib.pyplot as plt
+import seaborn as sns
+import plotly.express as px
+import pandas as pd
+import numpy as np
+# import pandas as pd
+
+
+# file_name = 'hhc_attributes_raw.csv'
+# file_path = f'/Workspace/Repos/piyush@loyalytics.in/lulu_notebooks/temp_data_files/{file_name}'
+
+# df_sku_attr_info = pd.read_csv(file_path)
+
+# # POC_MG_LIST = ['ALL PURPOSE CLEANER']
+# POC_MG_LIST = ['DISINFECTANTS']
+
+# df_sku_attr_info_poc = df_sku_attr_info[df_sku_attr_info.material_group_name.isin(POC_MG_LIST)]
+
+# df_sku_attr_info_poc.nunique()
+
+%md
+# Base Sales Table
+(last 2 years material_id level sales info)
+import pandas as pd
+
+# reading the raw attribute data for all SKUs for which data was mined.
+# contributing to about: 90% of all HHC sales
+
+file_name = 'hhc_attributes_raw.csv'
+file_path = f'/Workspace/Repos/piyush@loyalytics.in/lulu_notebooks/temp_data_files/{file_name}'
+
+df_sku_attr_info = pd.read_csv(file_path)
+
+print('Total Entries in the Attr. File: ', df_sku_attr_info.shape[0]) # 900
+
+print('Total Distinct SKUs in the Attr. File: ', df_sku_attr_info.material_id.nunique()) # 891
+
+print('\ncreating the base sales info table...')
+
+
+sku_attr_view_name = 'hhc_sku_attr_view'
+spark.createDataFrame(df_sku_attr_info).createOrReplaceTempView(sku_attr_view_name)
+
+
+# date range of the HHC -> APC MDS
+START_DATE = '2022-08-01'
+END_DATE = '2024-07-31'
+
+# sales info query
+query_hhc_ean_sales = f"""
+select
+t2.material_group_name,
+t2.material_id,
+t2.material_name,
+case when min(t3.material_id) is not null then 1 else 0 end as is_poc_sku,
+round(sum(t1.amount),2) as sales,
+count(distinct t1.transaction_id) num_txn,
+count(distinct t1.customer_id) num_customers,
+sum(t1.quantity) as qty
+from gold.transaction.uae_pos_transactions t1
+join gold.material.material_master t2
+on t1.product_id = t2.material_id
+left join (select distinct material_id as material_id from {sku_attr_view_name}) t3
+on t1.product_id = t3.material_id
+where t1.business_day between '{START_DATE}' and '{END_DATE}'
+and t1.amount > 0
+and t1.quantity > 0
+and t2.material_id in (select distinct material_id
+                       from gold.material.material_master
+                       where lower(category_name) = 'household cleaning')
+group by t2.material_group_name, t2.material_id, t2.material_name
+"""
+
+
+
+df_hhc_ean_sales = spark.sql(query_hhc_ean_sales)
+
+# save the sales table to dev-analytics
+df_hhc_ean_sales.write.mode("overwrite").option('overwriteSchema','true').saveAsTable("dev.analytics.pg_hhc_ean_sales")
+
+print('\t Done.')
+
+df_hhc_ean_sales.display()
+%md
+# Cluster Results (Raw)
+import pandas as pd
+
+# reading the raw clustering results (set of final SKUs slated for modelling)
+file_name = 'hhc_cluster_sku_info_final_master.csv'
+file_path = f'/Workspace/Repos/piyush@loyalytics.in/lulu_notebooks/temp_data_files/{file_name}'
+
+df_hhc_cluster_sku_info = pd.read_csv(file_path)
+
+spark.createDataFrame(df_hhc_cluster_sku_info).createOrReplaceTempView("sku_cluster_view")
+
+
+query_sales_contri = f"""
+with sku_mg_contri_info as (
+select
+material_group_name, material_id, mg_sales_contri
+from(
+    select
+      material_group_name,
+      material_id,
+      sales,
+      sum(sales) over(partition by material_group_name) as total_mg_sales,
+      round(sales/total_mg_sales,4) as mg_sales_contri
+    from
+      dev.analytics.pg_hhc_ean_sales
+    where material_id in (select material_id
+                          from sku_cluster_view) -- only SKUs from the cluster CSV file
+    )
+)
+
+select *
+from sku_mg_contri_info
+"""
+
+sdf_mg_sales_contri = spark.sql(query_sales_contri)
+df_mg_sales_contri = sdf_mg_sales_contri.toPandas()
+
+df_hhc_cluster_sku_info = df_hhc_cluster_sku_info.merge(df_mg_sales_contri, on=['material_group_name', 'material_id'], how='left')
+
+# total entries in the cluster CSV file
+print(df_hhc_cluster_sku_info.shape)
+
+# total SKUs slated for the final modelling (post cleanups and NA removals)
+print('total distinct SKUs: ', df_hhc_cluster_sku_info['material_id'].nunique())
+
+# writing the final SKU cluster + attribute data to the dev-analytics schema
+spark.createDataFrame(df_hhc_cluster_sku_info).write.mode("overwrite").option('overwriteSchema','true').saveAsTable("dev.analytics.pg_hhc_cluster_sku_info")
+
+df_hhc_cluster_sku_info.display()
+
+# (1671, 22)
+# total distinct SKUs:  557
+%md
+# Top MGs
+(mg level sales: overalls + cluster qualified)
+%sql
+select * from dev.analytics.pg_hhc_cluster_sku_info limit 5
+# MG level total sales (overall + poc + clus poc)
+
+query_mg_sales_agg = """
+with mg_sales_agg as (
+select
+material_group_name,
+total_sales,
+round(poc_sales,0) as poc_sales,
+round(clus_poc_sales,0) as clus_poc_sales,
+total_hhc_sales,
+sales_perc_overall,
+sales_perc_poc,
+sales_perc_clus_poc,
+round(sum(sales_perc_overall) over(order by total_sales desc),3) as cum_sales_perc_overall
+from(
+    select t1.material_group_name,
+    round(sum(t1.sales),0) as total_sales,
+    sum(t1.sales) filter(where t1.is_poc_sku = 1) as poc_sales,
+    sum(t1.sales) filter(where t2.material_id is not null) as clus_poc_sales,
+    round(sum(sum(t1.sales)) over(),0) as total_hhc_sales,
+    round(total_sales/total_hhc_sales,3) as sales_perc_overall,
+    round(poc_sales/total_hhc_sales,3) as sales_perc_poc,
+    round(clus_poc_sales/total_hhc_sales,3) as sales_perc_clus_poc
+
+    from dev.analytics.pg_hhc_ean_sales t1
+    left join (select distinct material_group_name, material_id
+               from dev.analytics.pg_hhc_cluster_sku_info) t2
+    on t1.material_id = t2.material_id
+    group by t1.material_group_name)
+)
+
+
+select
+material_group_name,
+sales_perc_clus_poc as clus_sku_cat_sales_contri
+from mg_sales_agg
+where clus_poc_sales is not null
+order by clus_sku_cat_sales_contri desc
+
+"""
+
+sdf_mg_sales_agg = spark.sql(query_mg_sales_agg)
+
+TOP_MG_DICT = {}
+
+for i, row in sdf_mg_sales_agg.toPandas().iterrows():
+    TOP_MG_DICT[row['material_group_name']] = row['clus_sku_cat_sales_contri']
+
+print('Final POC SKU (clustered) HHC Sales %:', 100*round(sum(TOP_MG_DICT.values()),2))
+sdf_mg_sales_agg.display()
+%md
+# Cluster Viz. (Raw)
+(for remapping, in case default segregation is not optimal)
+TOP_MG_LIST = list(TOP_MG_DICT.keys())
+TOP_MG_LIST
+import matplotlib.pyplot as plt
+import seaborn as sns
+import plotly.express as px
+import pandas as pd
+import numpy as np
+
+
+def plot_clusters(MG_NAME, weight_scheme, plot_remapped=False):
+
+    df_hhc_cluster_sku_info = spark.table('dev.analytics.pg_hhc_cluster_sku_info').toPandas()
+
+    df_mg_cluster_sku_info = df_hhc_cluster_sku_info[
+        (df_hhc_cluster_sku_info.material_group_name == MG_NAME) & 
+        (df_hhc_cluster_sku_info.weight_scheme == weight_scheme)
+    ].copy()
+
+    # total original clusters
+    print('Total Initial Clusters: ', df_mg_cluster_sku_info.cluster_idx.nunique())
+
+
+    # altering the 'df_mg_cluster_info' post scatter plot inspection and manual remapping
+    if plot_remapped:
+        conditions = [
+            (df_mg_cluster_sku_info['avg_unit_sales_price'] >=20),
+            (df_mg_cluster_sku_info['avg_unit_sales_price'] <20) & (df_mg_cluster_sku_info['avg_unit_sales_price'] > 16)
+        ]
+        choices = [1,2]
+        df_mg_cluster_sku_info['cluster_idx'] = np.select(conditions, choices, default=3)
+
+        # total remapped clusters
+        print('Total Remapped Clusters: ', df_mg_cluster_sku_info.cluster_idx.nunique())
+
+
+    fig = px.scatter(
+        df_mg_cluster_sku_info, 
+        x='avg_unit_sales_price', 
+        y='content', 
+        color='cluster_idx', 
+        size='mg_sales_contri',  # Bubble size based on mg_sales_contri
+        hover_name='material_name',
+        hover_data={'material_id': True},
+        title=f'MG: ({MG_NAME}) - SKU Cluster plot of price vs content',
+        labels={
+            'avg_unit_sales_price': 'Unit Sales Price',
+            'content': 'Content',
+            'cluster_idx': 'Cluster Index'
+        },
+        color_continuous_scale=px.colors.sequential.Plasma
+
+    )
+
+    fig_height = 600
+    fig_width = 1000
+
+    fig.update_layout(
+        legend_title_text='Cluster Index',
+        xaxis_title='Unit Sales Price',
+        yaxis_title='Content',
+        template='plotly_white',
+        height=fig_height,
+        width=fig_width,
+        title_x=0.5
+    )
+
+
+
+    fig.show(config={
+        'toImageButtonOptions': {
+            'format': 'png',
+            'filename': 'custom_image',
+            'height': fig_height,
+            'width': fig_width,
+            'scale': 1 
+        }
+    })
+
+    return df_mg_cluster_sku_info
+
+
+MG_NAME = 'INSECTICIDES'
+weight_scheme = 'w1'
+plot_remapped = False
+
+mg_final_clusters = plot_clusters(MG_NAME=MG_NAME, weight_scheme=weight_scheme, plot_remapped=plot_remapped)
+mg_final_clusters.display()
+%md
+# Save remapped clusters
+# get the source dataframe
+sdf_mg_final_clusters = spark.createDataFrame(mg_final_clusters)
+
+target_table = 'analytics.pricing.hhc_cluster_sku_info_remapped'
+
+# get current mg
+current_mg = mg_final_clusters.material_group_name.iloc[0]
+num_remapped_clusters = mg_final_clusters.cluster_idx.nunique()
+total_sku = mg_final_clusters.shape[0]
+
+print(f'Current MG to be added: {current_mg}')
+print(f"\t Total SKUs: {total_sku}, Total Clusters: {num_remapped_clusters}")
+
+# get list of existing mgs
+existing_mg_list = [row[0] for row in spark.sql(f"select distinct material_group_name from {target_table}").collect()]
+
+# conditional append operation
+if current_mg in existing_mg_list:
+    print(f"Current MG '{current_mg}' already present in the source table, SKIPPING append operation.")
+else:
+    sdf_mg_final_clusters.write.mode('append').saveAsTable(target_table)
+    print(f"Current MG '{current_mg}' ADDED to the target table.")
+%sql
+select
+material_group_name,
+weight_scheme,
+count(*) as num_skus,
+count(distinct cluster_idx) as num_clusters
+from analytics.pricing.hhc_cluster_sku_info_remapped
+group by material_group_name, weight_scheme
+order by material_group_name, weight_scheme
+%md
+# Cluster Viz. (Remapped)
+import matplotlib.pyplot as plt
+import seaborn as sns
+import plotly.express as px
+import pandas as pd
+import numpy as np
+
+
+def plot_clusters(MG_NAME, weight_scheme):
+
+    df_hhc_cluster_sku_info = spark.table('analytics.pricing.hhc_cluster_sku_info_remapped').toPandas()
+
+    df_mg_cluster_sku_info = df_hhc_cluster_sku_info[
+        (df_hhc_cluster_sku_info.material_group_name == MG_NAME) & 
+        (df_hhc_cluster_sku_info.weight_scheme == weight_scheme)
+    ].copy()
+
+    print('Total Remapped Clusters: ', df_mg_cluster_sku_info.cluster_idx.nunique())
+
+
+    fig = px.scatter(
+        df_mg_cluster_sku_info, 
+        x='avg_unit_sales_price', 
+        y='content', 
+        color='cluster_idx', 
+        size='mg_sales_contri',  # Bubble size based on mg_sales_contri
+        hover_name='material_name',
+        hover_data={'material_id': True},
+        title=f'MG: ({MG_NAME}) - SKU Cluster plot of price vs content',
+        labels={
+            'avg_unit_sales_price': 'Unit Sales Price',
+            'content': 'Content',
+            'cluster_idx': 'Cluster Index'
+        },
+        color_continuous_scale=px.colors.sequential.Plasma
+
+    )
+
+    fig_height = 600
+    fig_width = 1000
+
+    fig.update_layout(
+        legend_title_text='Cluster Index',
+        xaxis_title='Unit Sales Price',
+        yaxis_title='Content',
+        template='plotly_white',
+        height=fig_height,
+        width=fig_width,
+        title_x=0.5
+    )
+
+
+
+    fig.show(config={
+        'toImageButtonOptions': {
+            'format': 'png',
+            'filename': 'custom_image',
+            'height': fig_height,
+            'width': fig_width,
+            'scale': 1 
+        }
+    })
+
+    return df_mg_cluster_sku_info
+
+
+MG_NAME = 'DISINFECTANTS'
+weight_scheme = 'w1'
+
+mg_final_clusters = plot_clusters(MG_NAME=MG_NAME, weight_scheme=weight_scheme)
+
+# 10432	1213695

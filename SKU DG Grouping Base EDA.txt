@@ -1,0 +1,1696 @@
+%md
+## HHC SKU grouping
+%python
+# main output table of this notebook
+import pandas as pd
+
+file_path = '/Workspace/Repos/piyush@loyalytics.in/lulu_notebooks/temp_data_files/hhc_cluster_sku_info_final_master.csv'
+
+df_sku_cluster_info = pd.read_csv(file_path)
+
+spark.createDataFrame(df_sku_cluster_info).createOrReplaceTempView("sku_cluster_master_view")
+
+
+df_sku_cluster_info.shape
+select * from sku_cluster_master_view
+select weight_scheme, count(distinct material_id) as num_materials
+from sku_cluster_master_view
+where material_group_name = 'ALL PURPOSE CLEANER'
+group by weight_scheme
+%md
+# Start
+%md
+## final SKU list (base data)
+%python
+
+query = """
+with key_eans_hhc as (
+select
+product_id,
+material_name,
+round(sum(total_sales),1) as total_sales,
+sum(total_trans) as total_txn,
+sum(total_quantity) as total_qty,
+round(sum(total_sales)/sum(total_quantity),1) as avg_unit_sales_price
+from dev.sandbox.am_hhc_ean_sales
+where total_trans >= 100 -- filtering for EAN with less than 100 txn
+group by product_id, material_name
+),
+
+material_attrs_hhc as (
+select
+distinct
+material_group_name,
+material_id,
+material_description as material_name_attr,
+
+-- content/unit transformation steps
+case when content_unit in ('ML', 'GM') then content/1000
+     else content end as content,
+
+case when content_unit = 'ML' then 'L'
+     when content_unit = 'GM' then 'KG'
+     else content_unit end as content_unit,
+
+brand,
+pack_type,
+pack_numerator,
+regular_pack_flag,
+fragrance,
+eco_friendly,
+strength,
+target_surface,
+Environment as environment,
+form,
+packaging_material
+from dev.sandbox.am_hhc_attrs_info
+),
+
+merged_info as (
+select
+t1.*,
+t2.material_name,
+t2.total_sales,
+t2.total_txn,
+t2.total_qty,
+t2.avg_unit_sales_price
+from material_attrs_hhc t1
+join key_eans_hhc t2
+on t1.material_id = t2.product_id
+and t1.material_name_attr = t2.material_name
+)
+
+
+select
+material_group_name,
+material_id,
+material_name,
+avg_unit_sales_price,
+case 
+    WHEN avg_unit_sales_price BETWEEN 1.0 AND 10.0 THEN '1-10 AED'
+    WHEN avg_unit_sales_price BETWEEN 10.1 AND 20.0 THEN '10-20 AED'
+    WHEN avg_unit_sales_price BETWEEN 20.1 AND 30.0 THEN '20-30 AED'
+    WHEN avg_unit_sales_price BETWEEN 30.1 AND 40.0 THEN '30-40 AED'
+    WHEN avg_unit_sales_price BETWEEN 40.1 AND 60.0 THEN '40-60 AED'
+    ELSE '60+ AED'
+end as unit_sales_price_bracket,
+cast(content as double) as content,
+content_unit,
+brand,
+pack_type,
+pack_numerator,
+regular_pack_flag,
+strength,
+target_surface,
+Environment as environment,
+form,
+total_sales,
+total_qty
+from merged_info
+where content_unit NOT IN ('EA', 'NA', 'SQCM')
+"""
+
+# 'EA',
+# 'NA',
+# 'SQCM',
+# 'L',
+# 'GM',
+# 'KG'
+
+sdf_sku_attrs_base_raw = spark.sql(query)
+sdf_sku_attrs_base_raw.createOrReplaceTempView("sku_attrs_raw_view")
+
+# converting to pandas df and selecting the main columns
+df_sku_attrs_base = sdf_sku_attrs_base_raw.toPandas()
+
+df_sku_attrs_base.set_index('material_id', inplace=True)
+print('shape of the df:', df_sku_attrs_base.shape)
+df_sku_attrs_base.head()
+%md
+## attr. dist within mg
+with mg_agg_info as (
+select
+material_group_name,
+content_unit,
+count(distinct material_id) as num_materials,
+sum(count(distinct material_id)) over(partition by material_group_name) as total_skus
+from sku_attrs_raw_view
+group by material_group_name, content_unit
+)
+
+select material_group_name, content_unit, num_materials
+from mg_agg_info
+where total_skus >= 10
+order by total_skus desc
+%python
+import pandas as pd
+
+
+df = df_sku_attrs_base.copy().reset_index()
+
+
+attributes = ['content_unit', 'brand', 'pack_type', 'pack_numerator', 'regular_pack_flag', 
+              'strength', 'target_surface', 'environment', 'form']
+
+
+def group_and_calculate(df, attribute):
+    grouped = df.groupby(['material_group_name', attribute]).agg({
+        'material_id': 'nunique',
+        'total_sales': 'sum',
+        'total_qty': 'sum'
+    }).reset_index()
+    
+    grouped['avg_unit_sales_price'] = round(grouped['total_sales'] / grouped['total_qty'], 2)
+    grouped = grouped.rename(columns={'material_id': 'num_materials'})
+    grouped['attribute'] = attribute
+    grouped = grouped.rename(columns={attribute: 'attribute_level'})
+    
+    return grouped[['material_group_name', 'attribute', 'attribute_level', 'num_materials', 'avg_unit_sales_price']]
+
+
+results = []
+
+
+for attr in attributes:
+    result = group_and_calculate(df, attr)
+    results.append(result)
+
+
+final_result = pd.concat(results, ignore_index=True)
+
+
+final_result = final_result.sort_values(['material_group_name', 'attribute', 'attribute_level'])
+
+display(final_result)
+select material_group_name, material_id, avg_unit_sales_price
+from sku_attrs_raw_view
+where material_group_name in (
+'DISINFECTANTS',
+'ALL PURPOSE CLEANER',
+'WASHING UP',
+'TOILET CLEANERS',
+'INSECTICIDES'
+)
+%python
+
+
+def preprocess_data(df):
+    # Separate numerical and categorical columns
+    numerical_cols = df.select_dtypes(include=['int64', 'float64']).columns
+    categorical_cols = df.select_dtypes(include=['object']).columns
+
+    print('numericals:', numerical_cols)
+    print('categoricals:', categorical_cols)
+
+
+preprocess_data(df_sku_attrs_base)
+%md
+## base version clus
+-- %python
+
+-- import pandas as pd
+-- import numpy as np
+-- from scipy.cluster.hierarchy import dendrogram, linkage, fcluster
+-- from sklearn.preprocessing import MinMaxScaler
+-- import matplotlib.pyplot as plt
+-- from scipy.spatial.distance import pdist, squareform
+
+
+
+-- pd.set_option('display.max_columns', None)
+-- pd.set_option('display.width', None)
+-- pd.set_option('display.max_colwidth', None)
+
+
+-- def preprocess_data(df):
+    
+--     numerical_cols = ['avg_unit_sales_price', 'content']
+--     categorical_cols = ['content_unit', 'brand', 'pack_type', 'pack_numerator', 'regular_pack_flag', 'strength', 'target_surface', 'environment', 'form']
+    
+   
+--     df_encoded = pd.get_dummies(df, columns=categorical_cols)
+    
+--     return df_encoded
+
+-- def gower_distance(X):
+--     individual_variable_distances = []
+--     for i in range(X.shape[1]):
+--         feature = X[:, i]
+--         if np.issubdtype(feature.dtype, np.number):
+--             feature_range = np.ptp(feature)
+--             if feature_range == 0:  # Check for constant features
+--                 feature_dist = np.zeros((len(feature), len(feature)))
+--             else:
+--                 feature_dist = np.abs(feature[:, None] - feature) / feature_range
+--         else:
+--             feature_dist = feature[:, None] != feature
+        
+--         # Handle NaN values
+--         feature_dist = np.nan_to_num(feature_dist, nan=1.0)
+        
+--         individual_variable_distances.append(feature_dist)
+    
+--     gower_dist = np.array(individual_variable_distances).mean(axis=0)
+--     return gower_dist
+
+
+
+-- def perform_clustering(df):
+--     gower_dist = gower_distance(df.values)
+--     # Ensure the distance matrix is symmetric
+--     gower_dist = (gower_dist + gower_dist.T) / 2
+--     linkage_matrix = linkage(squareform(gower_dist), method='ward')
+--     return linkage_matrix
+
+
+
+-- def plot_dendrogram(linkage_matrix, title):
+--     plt.figure(figsize=(10, 7))
+--     dendrogram(linkage_matrix)
+--     plt.title(f'Dendrogram - {title}')
+--     plt.xlabel('Sample Index')
+--     plt.ylabel('Distance')
+--     plt.show()
+
+
+
+-- def get_cluster_assignments(linkage_matrix, df, n_clusters):
+--     cluster_assignments = fcluster(linkage_matrix, n_clusters, criterion='maxclust')
+--     df_clustered = df.copy()
+--     df_clustered['Cluster'] = cluster_assignments
+--     return df_clustered
+
+    
+
+-- def analyze_clusters(df_clustered):
+--     cluster_summary = df_clustered.groupby('Cluster').agg({
+--         'avg_unit_sales_price': [
+--             'count',
+--             'mean',
+--             'min',
+--             lambda x: x.quantile(0.25),
+--             lambda x: x.quantile(0.50),
+--             lambda x: x.quantile(0.75),
+--             lambda x: x.quantile(0.90),
+--             'max'
+--         ]
+--     }).reset_index()
+    
+--     cluster_summary.columns = [
+--         'Cluster', 'SKU_Count', 'Avg_Price', 'Min_Price', 
+--         'P25_Price', 'P50_Price', 'P75_Price', 'P90_Price', 'Max_Price'
+--     ]
+    
+--     return cluster_summary
+
+-- def main(df, material_group_name_input, n_clusters=5):
+    
+--     df_group = df[df['material_group_name'] == material_group_name_input].copy()
+    
+--     if df_group.empty:
+--         print(f"No data found for material group: {material_group_name_input}")
+--         return
+    
+    
+--     df_group = df_group.drop('material_group_name', axis=1)
+    
+--     # Preprocess the data
+--     df_preprocessed = preprocess_data(df_group)
+    
+--     # Perform clustering
+--     linkage_matrix = perform_clustering(df_preprocessed)
+    
+--     # Plot dendrogram
+--     plot_dendrogram(linkage_matrix, f"Material Group: {material_group_name_input}")
+    
+--     # Get cluster assignments
+--     df_clustered = get_cluster_assignments(linkage_matrix, df_group, n_clusters)
+    
+--     # Cluster Summary
+--     cluster_summary = analyze_clusters(df_clustered)
+--     print(f"\nCluster Summary for Material Group: {material_group_name_input}")
+--     print(cluster_summary)
+    
+--     # Analyze price similarity within clusters
+--     price_similarity = df_clustered.groupby('Cluster')['avg_unit_sales_price'].agg(['mean', 'std'])
+--     price_similarity['coefficient_of_variation'] = price_similarity['std'] / price_similarity['mean']
+--     print("\nPrice Similarity within Clusters (lower CV is better):")
+--     print(price_similarity['coefficient_of_variation'])
+    
+--     # Output final dataframe with cluster assignments
+--     df_final = df_clustered[['avg_unit_sales_price', 'Cluster']]
+--     print("\nFinal DataFrame with Cluster Assignments (first few rows):")
+--     print(df_final.head())
+    
+--     # Save data
+
+--     # output_file = f'sku_clusters_{material_group_name_input.replace(" ", "_")}.csv'
+--     # df_final.to_csv(output_file)
+--     # print(f"\nFull results saved to '{output_file}'")
+
+
+
+-- material_group_name_input = 'INSECTICIDES'
+-- main(df_sku_attrs_base, material_group_name_input)
+
+-- # DISINFECTANTS
+-- # ALL PURPOSE CLEANER
+-- # WASHING UP
+-- # TOILET CLEANERS
+-- # INSECTICIDES
+%md
+## outliers + non-weights clus
+-- %python
+-- import pandas as pd
+-- import numpy as np
+-- from scipy.cluster.hierarchy import dendrogram, linkage, fcluster
+-- from sklearn.preprocessing import MinMaxScaler
+-- import matplotlib.pyplot as plt
+-- from scipy.spatial.distance import pdist, squareform
+
+-- pd.set_option('display.max_columns', None)
+-- pd.set_option('display.width', None)
+-- pd.set_option('display.max_colwidth', None)
+
+-- def handle_outliers(df, columns):
+--     df_clean = df.copy()
+--     for col in columns:
+--         Q1 = df_clean[col].quantile(0.25)
+--         Q3 = df_clean[col].quantile(0.75)
+--         IQR = Q3 - Q1
+--         lower_bound = Q1 - 1.5 * IQR
+--         upper_bound = Q3 + 1.5 * IQR
+--         df_clean[col] = df_clean[col].clip(lower_bound, upper_bound)
+--     return df_clean
+
+-- def preprocess_data(df):
+--     numerical_cols = ['avg_unit_sales_price', 'content']
+--     categorical_cols = ['content_unit', 'brand', 'pack_type', 'pack_numerator', 'regular_pack_flag', 'strength', 'target_surface', 'environment', 'form']
+    
+   
+--     df_clean = handle_outliers(df, numerical_cols)
+    
+  
+--     df_encoded = pd.get_dummies(df_clean, columns=categorical_cols)
+    
+--     return df_encoded
+
+-- def gower_distance(X):
+--     individual_variable_distances = []
+--     for i in range(X.shape[1]):
+--         feature = X[:, i]
+--         if np.issubdtype(feature.dtype, np.number):
+--             feature_range = np.ptp(feature)
+--             if feature_range == 0:  # Check for constant features
+--                 feature_dist = np.zeros((len(feature), len(feature)))
+--             else:
+--                 feature_dist = np.abs(feature[:, None] - feature) / feature_range
+--         else:
+--             feature_dist = feature[:, None] != feature
+        
+   
+--         feature_dist = np.nan_to_num(feature_dist, nan=1.0)
+        
+--         individual_variable_distances.append(feature_dist)
+    
+--     gower_dist = np.array(individual_variable_distances).mean(axis=0)
+--     return gower_dist
+
+
+-- def perform_clustering(df):
+--     gower_dist = gower_distance(df.values)
+    
+--     gower_dist = (gower_dist + gower_dist.T) / 2
+--     linkage_matrix = linkage(squareform(gower_dist), method='ward')
+--     return linkage_matrix
+
+
+-- def plot_dendrogram(linkage_matrix, title):
+--     plt.figure(figsize=(10, 7))
+--     dendrogram(linkage_matrix)
+--     plt.title(f'Dendrogram - {title}')
+--     plt.xlabel('Sample Index')
+--     plt.ylabel('Distance')
+--     plt.show()
+
+
+
+-- def get_cluster_assignments(linkage_matrix, df, n_clusters):
+--     cluster_assignments = fcluster(linkage_matrix, n_clusters, criterion='maxclust')
+--     df_clustered = df.copy()
+--     df_clustered['Cluster'] = cluster_assignments
+--     return df_clustered
+
+
+-- def analyze_clusters(df_clustered):
+--     cluster_summary = df_clustered.groupby('Cluster').agg({
+--         'avg_unit_sales_price': [
+--             'count',
+--             'mean',
+--             'min',
+--             lambda x: x.quantile(0.25),
+--             lambda x: x.quantile(0.50),
+--             lambda x: x.quantile(0.75),
+--             lambda x: x.quantile(0.90),
+--             'max'
+--         ]
+--     }).reset_index()
+    
+--     cluster_summary.columns = [
+--         'Cluster', 'SKU_Count', 'Avg_Price', 'Min_Price', 
+--         'P25_Price', 'P50_Price', 'P75_Price', 'P90_Price', 'Max_Price'
+--     ]
+    
+--     return cluster_summary
+
+
+
+-- def main(df, material_group_name_input, n_clusters=5):
+--     df_group = df[df['material_group_name'] == material_group_name_input].copy()
+    
+--     if df_group.empty:
+--         print(f"No data found for material group: {material_group_name_input}")
+--         return
+    
+--     df_group = df_group.drop('material_group_name', axis=1)
+    
+--     # Preprocess the data
+--     df_preprocessed = preprocess_data(df_group)
+    
+--     # Perform clustering
+--     linkage_matrix = perform_clustering(df_preprocessed)
+    
+--     # Plot dendrogram
+--     plot_dendrogram(linkage_matrix, f"Material Group: {material_group_name_input}")
+    
+--     # Get cluster assignments
+--     df_clustered = get_cluster_assignments(linkage_matrix, df_group, n_clusters)
+    
+--     # Cluster Summary
+--     cluster_summary = analyze_clusters(df_clustered)
+--     print(f"\nCluster Summary for Material Group: {material_group_name_input}")
+--     print(cluster_summary)
+    
+--     # Analyze price similarity within clusters
+--     price_similarity = df_clustered.groupby('Cluster')['avg_unit_sales_price'].agg(['mean', 'std'])
+--     price_similarity['coefficient_of_variation'] = price_similarity['std'] / price_similarity['mean']
+--     print("\nPrice Similarity within Clusters (lower CV is better):")
+--     print(price_similarity['coefficient_of_variation'])
+    
+--     # Output final dataframe with cluster assignments
+--     df_final = df_clustered[['avg_unit_sales_price', 'Cluster']]
+--     print("\nFinal DataFrame with Cluster Assignments (first few rows):")
+--     print(df_final.head())
+
+-- material_group_name_input = 'INSECTICIDES'
+-- main(df_sku_attrs_base, material_group_name_input)
+%md
+## outliers + weights clus
+-- %python
+
+-- import pandas as pd
+-- import numpy as np
+-- from scipy.cluster.hierarchy import dendrogram, linkage, fcluster
+-- from sklearn.preprocessing import MinMaxScaler
+-- import matplotlib.pyplot as plt
+-- from scipy.spatial.distance import pdist, squareform
+
+-- pd.set_option('display.max_columns', None)
+-- pd.set_option('display.width', None)
+-- pd.set_option('display.max_colwidth', None)
+
+-- def handle_outliers(df, columns):
+--     df_clean = df.copy()
+--     for col in columns:
+--         Q1 = df_clean[col].quantile(0.25)
+--         Q3 = df_clean[col].quantile(0.75)
+--         IQR = Q3 - Q1
+--         lower_bound = Q1 - 1.5 * IQR
+--         upper_bound = Q3 + 1.5 * IQR
+--         df_clean[col] = df_clean[col].clip(lower_bound, upper_bound)
+--     return df_clean
+
+-- def preprocess_data(df):
+--     numerical_cols = ['avg_unit_sales_price']
+--     categorical_cols = ['content_unit', 'brand', 'pack_type', 'regular_pack_flag', 'strength', 'target_surface', 'environment', 'form']
+    
+--     df_clean = handle_outliers(df, numerical_cols)
+    
+--     df_encoded = pd.get_dummies(df_clean, columns=categorical_cols)
+    
+--     return df_encoded
+
+
+-- def gower_distance_weighted(X, price_col_name='avg_unit_sales_price', price_weight=0.5):
+--     if not isinstance(X, pd.DataFrame):
+--         raise ValueError("Input X should be a pandas DataFrame")
+    
+--     if price_col_name not in X.columns:
+--         raise ValueError(f"Column '{price_col_name}' not found in the dataset")
+    
+--     n_features = X.shape[1]
+--     weights = np.full(n_features, (1 - price_weight) / (n_features - 1))
+--     weights[X.columns.get_loc(price_col_name)] = price_weight
+    
+--     individual_variable_distances = []
+--     for i, col in enumerate(X.columns):
+--         feature = X[col].values
+--         if np.issubdtype(feature.dtype, np.number):
+--             feature_range = np.ptp(feature)
+--             if feature_range == 0:
+--                 feature_dist = np.zeros((len(feature), len(feature)))
+--             else:
+--                 feature_dist = np.abs(feature[:, None] - feature) / feature_range
+--         else:
+--             feature_dist = feature[:, None] != feature
+        
+--         feature_dist = np.nan_to_num(feature_dist, nan=1.0)
+        
+--         individual_variable_distances.append(feature_dist)
+    
+--     weighted_distances = [dist * weight for dist, weight in zip(individual_variable_distances, weights)]
+    
+--     gower_dist = np.sum(weighted_distances, axis=0)
+    
+--     return gower_dist
+
+
+-- def perform_clustering(df):
+--     gower_dist = gower_distance_weighted(df)
+--     gower_dist = (gower_dist + gower_dist.T) / 2
+--     linkage_matrix = linkage(squareform(gower_dist), method='ward')
+--     return linkage_matrix
+
+
+-- def plot_dendrogram(linkage_matrix, title):
+--     plt.figure(figsize=(10, 7))
+--     dendrogram(linkage_matrix)
+--     plt.title(f'Dendrogram - {title}')
+--     plt.xlabel('Sample Index')
+--     plt.ylabel('Distance')
+--     plt.show()
+
+
+
+-- def get_cluster_assignments(linkage_matrix, df, n_clusters):
+--     cluster_assignments = fcluster(linkage_matrix, n_clusters, criterion='maxclust')
+--     df_clustered = df.copy()
+--     df_clustered['Cluster'] = cluster_assignments
+--     return df_clustered
+
+
+-- def analyze_clusters(df_clustered):
+--     cluster_summary = df_clustered.groupby('Cluster').agg({
+--         'avg_unit_sales_price': [
+--             'count',
+--             'mean',
+--             'min',
+--             lambda x: x.quantile(0.25),
+--             lambda x: x.quantile(0.50),
+--             lambda x: x.quantile(0.75),
+--             lambda x: x.quantile(0.90),
+--             'max'
+--         ]
+--     }).reset_index()
+    
+--     cluster_summary.columns = [
+--         'Cluster', 'SKU_Count', 'Avg_Price', 'Min_Price', 
+--         'P25_Price', 'P50_Price', 'P75_Price', 'P90_Price', 'Max_Price'
+--     ]
+    
+--     return cluster_summary
+
+
+
+-- def main(df, material_group_name_input, n_clusters=5):
+--     df_group = df[df['material_group_name'] == material_group_name_input].copy()
+    
+--     if df_group.empty:
+--         print(f"No data found for material group: {material_group_name_input}")
+--         return
+    
+--     # Drop material group column
+--     df_group = df_group.drop('material_group_name', axis=1)
+    
+--     # Preprocess the data
+--     df_preprocessed = preprocess_data(df_group)
+    
+--     # Perform clustering
+--     linkage_matrix = perform_clustering(df_preprocessed)
+    
+--     # Plot dendrogram
+--     plot_dendrogram(linkage_matrix, f"Material Group: {material_group_name_input}")
+    
+--     # Get cluster assignments
+--     df_clustered = get_cluster_assignments(linkage_matrix, df_group, n_clusters)
+    
+--     # Cluster Summary
+--     cluster_summary = analyze_clusters(df_clustered)
+--     print(f"\nCluster Summary for Material Group: {material_group_name_input}")
+--     print(cluster_summary)
+    
+--     # Analyze price similarity within clusters
+--     price_similarity = df_clustered.groupby('Cluster')['avg_unit_sales_price'].agg(['mean', 'std'])
+--     price_similarity['coefficient_of_variation'] = price_similarity['std'] / price_similarity['mean']
+--     print("\nPrice Similarity within Clusters (lower CV is better):")
+--     print(price_similarity['coefficient_of_variation'])
+    
+--     # Output final dataframe with cluster assignments
+--     df_final = df_clustered[['avg_unit_sales_price', 'Cluster']]
+--     print("\nFinal DataFrame with Cluster Assignments (first few rows):")
+--     print(df_final.head())
+
+-- material_group_name_input = 'INSECTICIDES'
+-- main(df_sku_attrs_base, material_group_name_input)
+%md
+# KDE/Dendogram plots
+%md
+## input data prep
+%python
+
+import pandas as pd
+import numpy as np
+## Min does not work so install below
+from builtins import min
+
+def create_ordinal_category(group):
+    for col in ['avg_unit_sales_price', 'content']:
+        unique_values = group[col].nunique()
+        if unique_values == 1:
+            group[f'{col}_ordinal'] = 1
+        else:
+            try:
+                group[f'{col}_ordinal'] = pd.qcut(group[col], q=min(unique_values, 4), labels=False, duplicates='drop') + 1   ## min does not work so installed min from above import
+            except ValueError:
+                group[f'{col}_ordinal'] = group[col].rank(method='dense', ascending=True).astype(int)
+                group[f'{col}_ordinal'] = pd.cut(group[f'{col}_ordinal'], bins=min(4, unique_values), labels=False) + 1
+    return group
+
+
+# assign it to a new ordinal transformed dataframe
+df_sku_attrs_base_trans = df_sku_attrs_base.reset_index().groupby('material_group_name', group_keys=True).apply(create_ordinal_category)
+
+
+df_sku_attrs_base_trans = df_sku_attrs_base_trans.reset_index(drop=True).set_index("material_id")
+
+print(df_sku_attrs_base_trans.shape)
+df_sku_attrs_base_trans.head()
+%python
+
+# checking the ordinal values
+
+df_ordinal_test = df_sku_attrs_base_trans[['material_group_name', 'avg_unit_sales_price', 'avg_unit_sales_price_ordinal', 'content', 'content_ordinal']].copy()
+
+df_ordinal_test_sorted = df_ordinal_test.sort_values(by=['material_group_name', 'avg_unit_sales_price'])
+
+df_ordinal_test_sorted.reset_index().display()
+%md
+## mg size
+with mg_agg_base as (
+select material_group_name,
+round(sum(total_sales),0) as total_sales,
+sum(sum(total_sales)) over() as total_cat_sales,
+count(distinct material_id) as num_skus
+from sku_attrs_raw_view
+group by material_group_name
+having num_skus >= 10
+)
+
+select
+material_group_name,
+total_sales,
+round(total_sales/total_cat_sales,2) as cat_sales_perc,
+num_skus
+from mg_agg_base
+order by cat_sales_perc desc
+%python
+
+# define the column set that goes as cluster data input
+
+COL_LIST = [
+    "material_group_name",
+    # "avg_unit_sales_price",
+    # "unit_sales_price_bracket",
+    # "content",
+    # "content_unit",
+    "brand",
+    "pack_type",
+    # "pack_numerator",
+    "regular_pack_flag",
+    "strength",
+    "target_surface",
+    "environment",
+    "form",
+    # "total_sales",
+    # "total_qty",
+    'avg_unit_sales_price_ordinal',
+    'content_ordinal'
+]
+
+df_sku_attrs_base_input_ = df_sku_attrs_base_trans[COL_LIST]
+# save material groups as a list
+
+query = """
+select material_group_name,
+round(sum(total_sales),0) as total_sales,
+count(distinct material_id) as num_skus
+from sku_attrs_raw_view
+group by material_group_name
+having num_skus >= 10
+order by total_sales desc
+"""
+
+sdf_mg_sales = spark.sql(query)
+pdf_mg_sales = sdf_mg_sales.toPandas()
+
+mg_list = pdf_mg_sales.material_group_name.values
+
+print('total MGs being considered: ', len(mg_list))
+
+
+df_sku_attrs_base_input = df_sku_attrs_base_input_[df_sku_attrs_base_input_['material_group_name'].isin(mg_list)]
+
+
+# df_sku_attrs_base_input['unit_sales_price_bracket_1'] = df_sku_attrs_base_input['unit_sales_price_bracket']
+
+
+# print final col list
+print(df_sku_attrs_base_input.columns)
+
+
+# top mgs in terms of sales (also high SKU count)
+TOP_MGS = [
+'WASHING UP',
+'DISINFECTANTS',
+'ALL PURPOSE CLEANER',
+'BLEACH']
+
+
+# display the final input data
+print(df_sku_attrs_base_input.shape)
+df_sku_attrs_base_input.head()
+%python
+
+NUM_COLS = df_sku_attrs_base_input.select_dtypes(include=['int64', 'float64']).columns.tolist()
+CAT_COLS = df_sku_attrs_base_input.select_dtypes(include=['object', 'category']).columns.tolist()
+
+print("numerical cols:", NUM_COLS)
+print("\ncategorical cols:", CAT_COLS)
+
+# 'content_unit', 'brand', 'pack_type', 'regular_pack_flag', 'strength', 'target_surface', 'environment', 'form']
+%md
+## functions-v1: gower
+-- %python
+
+-- import pandas as pd
+-- import numpy as np
+-- import seaborn as sns
+-- from scipy.cluster.hierarchy import dendrogram, linkage, fcluster
+-- from sklearn.preprocessing import MinMaxScaler
+-- import matplotlib.pyplot as plt
+-- from scipy.spatial.distance import pdist, squareform
+
+
+-- pd.set_option('display.max_columns', None)
+-- pd.set_option('display.width', None)
+-- pd.set_option('display.max_colwidth', None)
+
+
+-- def handle_outliers(df, columns):
+--     df_clean = df.copy()
+--     for col in columns:
+--         Q1 = df_clean[col].quantile(0.25)
+--         Q3 = df_clean[col].quantile(0.75)
+--         IQR = Q3 - Q1
+--         lower_bound = Q1 - 1.5 * IQR
+--         upper_bound = Q3 + 1.5 * IQR
+--         df_clean[col] = df_clean[col].clip(lower_bound, upper_bound)
+--     return df_clean
+
+
+-- def preprocess_data(df):
+--     # manual entry required currently
+--     numerical_cols = []
+--     categorical_cols = ['unit_sales_price_bracket', 'content_unit', 'brand', 'pack_type', 'regular_pack_flag', 'strength', 'target_surface', 'environment', 'form']
+    
+--     if numerical_cols:
+--         df_clean = handle_outliers(df, numerical_cols)
+--     else:
+--         df_clean = df.copy()
+    
+--     df_encoded = pd.get_dummies(df_clean, columns=categorical_cols)
+    
+--     return df_encoded
+
+
+-- def gower_distance_weighted(X, price_col_name='avg_unit_sales_price', price_weight=0.5):
+
+--     if not isinstance(X, pd.DataFrame):
+--         raise ValueError("Input X should be a pandas DataFrame")
+    
+--     if price_col_name not in X.columns:
+--         raise ValueError(f"Column '{price_col_name}' not found in the dataset")
+    
+--     n_features = X.shape[1]
+--     weights = np.full(n_features, (1 - price_weight) / (n_features - 1))
+--     weights[X.columns.get_loc(price_col_name)] = price_weight
+    
+--     individual_variable_distances = []
+--     for i, col in enumerate(X.columns):
+--         feature = X[col].values
+--         if np.issubdtype(feature.dtype, np.number):
+--             feature_range = np.ptp(feature)
+--             if feature_range == 0:
+--                 feature_dist = np.zeros((len(feature), len(feature)))
+--             else:
+--                 feature_dist = np.abs(feature[:, None] - feature) / feature_range
+--         else:
+--             feature_dist = feature[:, None] != feature
+        
+--         feature_dist = np.nan_to_num(feature_dist, nan=1.0)
+        
+--         individual_variable_distances.append(feature_dist)
+    
+--     weighted_distances = [dist * weight for dist, weight in zip(individual_variable_distances, weights)]
+    
+--     gower_dist = np.sum(weighted_distances, axis=0)
+    
+--     return gower_dist
+
+
+-- def perform_clustering(df):
+--     gower_dist = gower_distance_weighted(df)
+--     gower_dist = (gower_dist + gower_dist.T) / 2
+--     linkage_matrix = linkage(squareform(gower_dist), method='ward')
+--     return linkage_matrix
+
+
+-- def plot_dendrogram(linkage_matrix, title):
+--     plt.figure(figsize=(12, 6))
+--     dendrogram(linkage_matrix)
+--     plt.title(f'Dendrogram - {title}')
+--     plt.xlabel('Sample Index')
+--     plt.ylabel('Distance')
+--     plt.show()
+
+
+-- def get_cluster_assignments(linkage_matrix, df, n_clusters):
+--     cluster_assignments = fcluster(linkage_matrix, n_clusters, criterion='maxclust')
+--     df_clustered = df.copy()
+--     df_clustered['Cluster'] = cluster_assignments
+--     return df_clustered
+
+
+-- def analyze_clusters(df_clustered):
+--     cluster_summary = df_clustered.groupby('Cluster').agg({
+--         'avg_unit_sales_price': [
+--             'count',
+--             'mean',
+--             'min',
+--             lambda x: x.quantile(0.25),
+--             lambda x: x.quantile(0.50),
+--             lambda x: x.quantile(0.75),
+--             lambda x: x.quantile(0.90),
+--             'max'
+--         ]
+--     }).reset_index()
+    
+--     cluster_summary.columns = [
+--         'Cluster', 'SKU_Count', 'Avg_Price', 'Min_Price', 
+--         'P25_Price', 'P50_Price', 'P75_Price', 'P90_Price', 'Max_Price'
+--     ]
+    
+--     return cluster_summary
+
+
+
+-- def plot_cluster_kde(df_clustered):
+--     plt.figure(figsize=(12, 6))
+    
+--     clusters = df_clustered['Cluster'].unique()
+--     color_palette = sns.color_palette("deep", n_colors=len(clusters))
+    
+--     for cluster, color in zip(clusters, color_palette):
+--         cluster_data = df_clustered[df_clustered['Cluster'] == cluster]
+--         sns.kdeplot(
+--             data=cluster_data,
+--             x='avg_unit_sales_price',
+--             color=color,
+--             label=f'Cluster {cluster}',
+--             alpha=0.5,
+--             fill=True,
+--             common_norm=False
+--         )
+    
+--     plt.title('KDE Plot of Average Unit Sales Price by Cluster')
+--     plt.xlabel('Average Unit Sales Price')
+--     plt.ylabel('Density')
+--     plt.legend(title='Cluster')
+--     plt.show()
+%md
+## single mg review: v1
+-- %python
+
+-- # driver code
+
+-- def main(df, material_group_name_input, n_clusters=3):
+--     df_group = df[df['material_group_name'] == material_group_name_input].copy()
+    
+--     if df_group.empty:
+--         print(f"No data found for material group: {material_group_name_input}")
+--         return
+    
+--     # Drop material group column
+--     df_group = df_group.drop('material_group_name', axis=1)
+    
+--     # Preprocess the data
+--     df_preprocessed = preprocess_data(df_group)
+    
+--     # Perform clustering
+--     linkage_matrix = perform_clustering(df_preprocessed)
+    
+--     # Plot dendrogram
+--     plot_dendrogram(linkage_matrix, f"Material Group: {material_group_name_input}")
+
+    
+--     # Get cluster assignments
+--     df_clustered = get_cluster_assignments(linkage_matrix, df_group, n_clusters)
+    
+--     # Cluster Summary
+--     cluster_summary = analyze_clusters(df_clustered)
+    
+    
+--     # Analyze price similarity within clusters
+--     price_similarity = df_clustered.groupby('Cluster')['avg_unit_sales_price'].agg(['mean', 'std'])
+--     price_similarity['coefficient_of_variation'] = price_similarity['std'] / price_similarity['mean']
+    
+--     # Output final dataframe with cluster assignments
+--     df_final = df_clustered[['avg_unit_sales_price', 'Cluster']]
+
+--     plot_cluster_kde(df_final)
+
+--     # Printing cluster metrics values
+
+--     print(f"\nCluster Summary for Material Group: {material_group_name_input}")
+--     print(cluster_summary)
+
+--     print("\nPrice Similarity within Clusters (lower CV is better):")
+--     print(price_similarity['coefficient_of_variation'])
+
+--     print("\nFinal DataFrame with Cluster Assignments (first few rows):")
+--     print(df_final.head())
+
+
+--     return df_clustered, df_final, cluster_summary, price_similarity
+
+
+-- # the material group for which the plots will be generated
+-- material_group_name_input = 'TOILET CLEANERS'
+
+-- df_clustered, df_final, cluster_summary, price_similarity = main(df_sku_attrs_base_input, material_group_name_input)
+%md
+## functions-v2: hamming
+%python
+
+import pandas as pd
+import numpy as np
+import seaborn as sns
+from scipy.cluster.hierarchy import dendrogram, linkage, fcluster
+from sklearn.preprocessing import MinMaxScaler
+import matplotlib.pyplot as plt
+from scipy.spatial.distance import pdist, squareform
+from sklearn.metrics import adjusted_rand_score, silhouette_samples
+from sklearn.cluster import AgglomerativeClustering
+
+pd.set_option('display.max_columns', None)
+pd.set_option('display.width', None)
+pd.set_option('display.max_colwidth', None)
+
+
+def preprocess_data(df, ordinal_cols):
+    categorical_cols = [col for col in df.columns if col not in ordinal_cols and df[col].dtype == 'object']
+
+    df_clean = df[ordinal_cols + categorical_cols].copy()
+    
+    for col in ordinal_cols:
+        df_clean[col] = df_clean[col].astype(int)
+    
+    df_encoded = pd.get_dummies(df_clean, columns=categorical_cols)
+    
+    return df_encoded
+
+
+def weighted_hamming_distance(X, ordinal_cols, ordinal_weights):
+    if not isinstance(X, pd.DataFrame):
+        raise ValueError("Input X should be a pandas DataFrame")
+    
+    for col in ordinal_cols:
+        if col not in X.columns:
+            raise ValueError(f"Ordinal column '{col}' not found in the dataset")
+    
+    nominal_weight = 1 - sum(ordinal_weights)
+    if nominal_weight < 0:
+        raise ValueError("Sum of ordinal weights should not exceed 1")
+    
+
+    nominal_cols = [col for col in X.columns if col not in ordinal_cols]
+    
+    feature_weights = pd.Series(index=X.columns, dtype='float64')
+    feature_weights[ordinal_cols] = ordinal_weights
+    feature_weights[nominal_cols] = nominal_weight / len(nominal_cols)
+    
+    def weighted_distance(X):
+        n_samples = X.shape[0]
+        distances = np.zeros((n_samples, n_samples))
+        
+        # to adjust if the ordinal error is to be <= 1 or can be upto 3
+        normalize_param = 1.0
+
+        for i, col in enumerate(X.columns):
+            if col in ordinal_cols:
+                col_distances = np.abs(X[col].values[:, None] - X[col].values) / normalize_param
+            else:
+                col_distances = (X[col].values[:, None] != X[col].values).astype(int)
+            
+            distances += feature_weights[col] * col_distances
+        
+        return distances
+    
+    return squareform(weighted_distance(X))
+
+
+def plot_dendrogram(linkage_matrix, title):
+    plt.figure(figsize=(12, 6))
+    dendrogram(linkage_matrix)
+    plt.title(f'Dendrogram - {title}')
+    plt.xlabel('Sample Index')
+    plt.ylabel('Distance')
+    plt.show()
+
+
+def get_cluster_assignments(linkage_matrix, df, n_clusters):
+    cluster_assignments = fcluster(linkage_matrix, n_clusters, criterion='maxclust')
+    df_clustered = df.copy()
+    df_clustered['Cluster'] = cluster_assignments
+    return df_clustered
+
+
+def analyze_clusters(df_clustered):
+    cluster_summary = df_clustered.groupby('Cluster').agg({
+        'unit_sales_price_bracket': ['count', lambda x: x.value_counts().index[0]]
+    }).reset_index()
+    
+    cluster_summary.columns = ['Cluster', 'SKU_Count', 'Most_Common_Price_Bracket']
+    
+    return cluster_summary
+
+
+def custom_silhouette_score(X, labels, metric):
+    distances = metric(X)
+    return np.mean(silhouette_samples(squareform(distances), labels, metric='precomputed'))
+
+
+def plot_cluster_distribution(df_clustered):
+    plt.figure(figsize=(12, 6))
+    
+    # Get unique clusters and price brackets
+    clusters = sorted(df_clustered['Cluster'].unique())
+    price_brackets = sorted(df_clustered['unit_sales_price_bracket'].unique())
+    
+    # Prepare data for stacked bar plot
+    data = []
+    for cluster in clusters:
+        cluster_data = df_clustered[df_clustered['Cluster'] == cluster]['unit_sales_price_bracket'].value_counts()
+        data.append([cluster_data.get(bracket, 0) for bracket in price_brackets])
+    
+    data = np.array(data)
+    
+    # Create stacked bar plot
+    bottom = np.zeros(len(clusters))
+    for i, bracket in enumerate(price_brackets):
+        plt.bar(clusters, data[:, i], bottom=bottom, label=bracket)
+        bottom += data[:, i]
+    
+    plt.xlabel('Cluster')
+    plt.ylabel('Count')
+    plt.title('Distribution of Price Brackets within Clusters')
+    plt.legend(title='Price Bracket', bbox_to_anchor=(1.05, 1), loc='upper left')
+    plt.tight_layout()
+    plt.show()
+
+    # Print percentage composition
+    print("\nPercentage Composition of Price Brackets in Each Cluster:")
+    for cluster in clusters:
+        cluster_data = df_clustered[df_clustered['Cluster'] == cluster]['unit_sales_price_bracket'].value_counts(normalize=True) * 100
+        print(f"\nCluster {cluster}:")
+        for bracket, percentage in cluster_data.items():
+            print(f"  {bracket}: {percentage:.2f}%")
+%md
+## single mg review: v2
+%python
+
+# base input table check
+df_sku_attrs_base_input.sort_values(by='material_group_name').head()
+%md
+## optimal K finding
+%python
+
+
+print('total distinct MG count:', df_sku_attrs_base_input.material_group_name.nunique(),'\n')
+
+df_sku_attrs_base_input.groupby('material_group_name').size().sort_values(ascending=True)
+%md
+## ordinal weights
+%python
+
+# ordinal weighting scheme
+
+ordinal_cols = ['avg_unit_sales_price_ordinal', 'content_ordinal']
+
+# set to [0.111, 0.111] for equal weighting scheme
+
+# weight_scheme = 'w1'
+# ordinal_weights = [0.4, 0.15]
+
+# weight_scheme = 'w2'
+# ordinal_weights = [0.3, 0.15]
+
+weight_scheme = 'w3'
+ordinal_weights = [0.35, 0.15]
+
+# weight_scheme = 'w4'
+# ordinal_weights = [0.45, 0.15]
+
+
+
+
+print('ordinal weighting scheme: ', ordinal_cols, ordinal_weights)
+%python
+
+def cluster_score_metrics(df, ordinal_cols, ordinal_weights):
+    results = []
+    
+    for material_group in df['material_group_name'].unique():
+        df_group = df[df['material_group_name'] == material_group].copy()
+
+        df_group = df_group.drop('material_group_name', axis=1)
+        
+        df_preprocessed = preprocess_data(df_group, ordinal_cols)
+        
+        # Check if df_preprocessed has enough data for clustering
+        if df_preprocessed.shape[0] < 2:
+            print(f"Skipping material group '{material_group}' due to insufficient data.")
+            continue
+        
+        hamming_dist = weighted_hamming_distance(df_preprocessed, ordinal_cols, ordinal_weights)
+        
+        # Check if hamming_dist is empty
+        if len(hamming_dist) == 0:
+            print(f"Skipping material group '{material_group}' due to empty distance matrix.")
+            continue
+        
+        linkage_matrix = linkage(hamming_dist, method='ward')
+        
+        for n_clusters in range(2, min(6, df_preprocessed.shape[0] + 1)):
+            cluster_assignments = fcluster(linkage_matrix, n_clusters, criterion='maxclust')
+            
+            # Check if we have at least two clusters
+            if len(np.unique(cluster_assignments)) < 2:
+                print(f"Skipping {n_clusters} clusters for material group '{material_group}' due to insufficient unique clusters.")
+                continue
+            
+            silhouette_score = custom_silhouette_score(
+                df_preprocessed, 
+                cluster_assignments, 
+                lambda X: weighted_hamming_distance(X, ordinal_cols, ordinal_weights)
+            )
+            
+            results.append({
+                'material_group': material_group,
+                'n_clusters': n_clusters,
+                'silhouette_score': silhouette_score
+            })
+    
+    df_cluster_scores = pd.DataFrame(results)
+    return df_cluster_scores
+
+df_cluster_scores = cluster_score_metrics(df_sku_attrs_base_input, ordinal_cols, ordinal_weights)
+
+
+df_cluster_scores = df_cluster_scores.sort_values(['material_group', 'silhouette_score'], ascending=[True, False])
+
+df_cluster_scores['rank'] = df_cluster_scores.groupby('material_group')['silhouette_score'].rank(method='min', ascending=False)
+
+# saving optimal K values to a dict
+optimal_clusters_dict = df_cluster_scores[df_cluster_scores['rank'] == 1].set_index('material_group')['n_clusters'].to_dict()
+
+df_cluster_scores[df_cluster_scores['rank']==1].display()
+%python
+TOP_MGS
+%python
+df_cluster_scores.head()
+%md
+## single K check
+%python
+import pprint
+
+
+print(f'Total MG clusters formed: {len(optimal_clusters_dict)}\n')
+
+pprint.pprint(optimal_clusters_dict)
+select material_group_name, count(distinct material_id), count(material_id), count(distinct cluster_idx) as num_clusters
+from analytics.pricing.hhc_cluster_sku_info_remapped
+group by material_group_name
+%python
+
+df_sku_attrs_base_input.head()
+-- %python
+
+-- def main(df, material_group_name_input, ordinal_cols, ordinal_weights, n_clusters=4):
+--     df_group = df[df['material_group_name'] == material_group_name_input].copy()
+    
+--     if df_group.empty:
+--         print(f"No data found for material group: {material_group_name_input}")
+--         return
+    
+--     # Dropping the material group name
+--     df_group = df_group.drop('material_group_name', axis=1)
+    
+--     # Preprocess the data
+--     df_preprocessed = preprocess_data(df_group, ordinal_cols)
+    
+    -- # Perform clustering using the weighted Hamming distance function
+    -- hamming_dist = weighted_hamming_distance(df_preprocessed, ordinal_cols, ordinal_weights)
+
+--     linkage_matrix = linkage(hamming_dist, method='ward')
+    
+--     # Plot dendrogram
+--     plot_dendrogram(linkage_matrix, f"Material Group: {material_group_name_input}")
+    
+--     # Get cluster assignments
+--     df_clustered = get_cluster_assignments(linkage_matrix, df_group, n_clusters)
+    
+--     # Cluster Summary
+--     # cluster_summary = analyze_clusters(df_clustered)
+    
+--     # Analyze price bracket similarity within clusters
+--     # price_bracket_similarity = df_clustered.groupby('Cluster')['unit_sales_price_bracket'].agg(lambda x: x.value_counts().index[0])
+    
+--     # Output final dataframe with cluster assignments
+--     df_final = df_clustered[['material_id', 'Cluster']]
+
+--     # Plot cluster distribution
+--     plot_cluster_distribution(df_final)
+
+--     # Printing cluster metrics values
+--     print(f"\nCluster Summary for Material Group: {material_group_name_input}")
+--     print(cluster_summary)
+
+--     print("\nMost common price bracket within Clusters:")
+--     print(price_bracket_similarity)
+
+--     print("\nFinal DataFrame with Cluster Assignments (first few rows):")
+--     print(df_final.head())
+
+--     return df_clustered, df_final, cluster_summary, price_bracket_similarity
+
+
+-- # single MG check
+-- ordinal_cols = ['avg_unit_sales_price_ordinal', 'content_ordinal']
+-- ordinal_weights = [0.35, 0.15]  # set to [0.111, 0.111] for equal weighting scheme
+-- n_clusters = 2
+-- material_group_name_input = 'BLEACH'
+
+
+-- df_clustered, df_final, cluster_summary, price_bracket_similarity = main(df_sku_attrs_base_input, material_group_name_input, n_clusters = n_clusters, ordinal_cols=ordinal_cols, ordinal_weights=ordinal_weights)
+%md
+## combined mg cluster data
+(cluster assignment data for all MGs)
+%python
+
+# for hamming distance (all categorical, with some ordinal)
+def main_for_loop(df, optimal_clusters, ordinal_cols, ordinal_weights):
+    results = []
+    
+    for material_group, n_clusters in optimal_clusters.items():
+        df_group = df[df['material_group_name'] == material_group].copy()
+        
+        if df_group.empty:
+            print(f"No data found for material group: {material_group}")
+            continue
+        
+        df_preprocessed = preprocess_data(df_group, ordinal_cols)
+        
+        hamming_dist = weighted_hamming_distance(df_preprocessed, ordinal_cols, ordinal_weights)
+
+        linkage_matrix = linkage(hamming_dist, method='ward')
+        
+        cluster_assignments = fcluster(linkage_matrix, n_clusters, criterion='maxclust')
+        
+        df_result = pd.DataFrame({
+            'material_group_name': df_group['material_group_name'],
+            'material_id': df_group.index,
+            'cluster_idx': cluster_assignments
+        })
+        
+        results.append(df_result)
+    
+    master_df = pd.concat(results, ignore_index=True)
+    return master_df
+
+
+print('ordinal weighting scheme: ', ordinal_cols, ordinal_weights, '\n')
+
+master_df = main_for_loop(df_sku_attrs_base_input, optimal_clusters_dict, ordinal_cols=ordinal_cols, ordinal_weights=ordinal_weights)
+master_df.display()
+-- %python
+
+-- # for mixed data
+
+-- # master dataframes
+-- cluster_summary_master = pd.DataFrame()
+-- df_final_master = pd.DataFrame()
+
+
+-- def main_for_loop(df, material_group_name_input, n_clusters=4):
+--     df_group = df[df['material_group_name'] == material_group_name_input].copy()
+    
+--     if df_group.empty:
+--         print(f"No data found for material group: {material_group_name_input}")
+--         return None, None, None, None
+    
+--     df_group = df_group.drop('material_group_name', axis=1)
+--     df_preprocessed = preprocess_data(df_group)
+--     linkage_matrix = perform_clustering(df_preprocessed)
+--     df_clustered = get_cluster_assignments(linkage_matrix, df_group, n_clusters)
+--     cluster_summary = analyze_clusters(df_clustered)
+--     price_similarity = df_clustered.groupby('Cluster')['avg_unit_sales_price'].agg(['mean', 'std'])
+--     price_similarity['coefficient_of_variation'] = price_similarity['std'] / price_similarity['mean']
+--     df_final = df_clustered[['avg_unit_sales_price', 'Cluster']]
+    
+--     return df_clustered, df_final, cluster_summary, price_similarity
+
+
+
+-- for material_group in mg_list:
+--     print(f"Processing material group: {material_group}")
+    
+--     _, df_final, cluster_summary, _ = main_for_loop(df_sku_attrs_base_input, material_group)
+    
+--     if df_final is not None and cluster_summary is not None:
+
+--         df_final['material_group'] = material_group
+--         cluster_summary['material_group'] = material_group
+        
+--         # append mg clusters to master dataframe
+--         cluster_summary_master = pd.concat([cluster_summary_master, cluster_summary], ignore_index=True)
+--         df_final_master = pd.concat([df_final_master, df_final.reset_index()], ignore_index=True)
+
+-- print("--------------------")
+-- print(f"\nTotal MG added: ", len(mg_list))
+-- print(f"\nShape of cluster_summary_master: {cluster_summary_master.shape}")
+-- print(f"Shape of df_final_master: {df_final_master.shape}")
+%md
+# table writes
+%md
+## Master SKU Table
+(with cluster_idx)
+%python
+
+print(f"current weight scheme type: '{weight_scheme}', wt list: {ordinal_weights}")
+%python
+
+sdf_final_master = spark.createDataFrame(master_df)
+
+sdf_final_master.createOrReplaceTempView("df_final_master_view")
+
+
+query_cluster_skus = f"""
+select
+t2.*, t1.cluster_idx, '{weight_scheme}' as weight_scheme
+from df_final_master_view t1
+join sku_attrs_raw_view t2
+on t1.material_id = t2.material_id
+"""
+
+sdf_cluster_sku_info = spark.sql(query_cluster_skus)
+
+
+# saving to sandbox (intializing the table)
+# sdf_cluster_sku_info.write \
+#     .option("mergeSchema", "true") \
+#     .mode("overwrite") \
+#     .saveAsTable("dev.sandbox.pg_hhc_cluster_sku_info")
+
+
+# append operation for a different weight_scheme
+source_view = 'sdf_cluster_sku_info_view'
+sdf_cluster_sku_info.createOrReplaceTempView(source_view)
+
+spark.sql(f"""
+MERGE INTO dev.sandbox.pg_hhc_cluster_sku_info AS target
+USING {source_view} AS source
+ON target.weight_scheme = source.weight_scheme
+WHEN NOT MATCHED THEN INSERT *
+""")
+
+pdf_cluster_sku_info = sdf_cluster_sku_info.toPandas()
+
+pdf_cluster_sku_info.display()
+%python
+
+COL_LIST_TEMP = ['material_id','avg_unit_sales_price_ordinal','content_ordinal']
+df_sku_ordinal_info = spark.createDataFrame(df_sku_attrs_base_trans.reset_index()).select(COL_LIST_TEMP)
+
+df_sku_ordinal_info.display()
+%python
+df_sku_info = spark.table("dev.sandbox.pg_hhc_cluster_sku_info")
+
+df_joined_sku_info_ordinal = df_sku_info.join(
+    df_sku_ordinal_info,
+    on="material_id",
+    how="left"
+)
+
+# Check row counts
+original_count = df_sku_info.count()
+joined_count = df_joined_sku_info_ordinal.count()
+
+print(f"Original row count: {original_count}")
+print(f"Joined row count: {joined_count}")
+print(f"Row counts match: {original_count == joined_count}")
+
+# Check new columns
+original_columns = set(df_sku_info.columns)
+joined_columns = set(df_joined_sku_info_ordinal.columns)
+new_columns = joined_columns - original_columns
+
+print(f"New columns added: {new_columns}")
+print(f"Number of new columns: {len(new_columns)}")
+print(f"New columns are the expected ordinal columns: {new_columns == {'avg_unit_sales_price_ordinal', 'content_ordinal'}}")
+
+# Display the joined DataFrame
+df_joined_sku_info_ordinal.display()
+%python
+# Get the number of rows
+num_rows = df_joined_sku_info_ordinal.count()
+
+# Get the number of columns
+num_cols = len(df_joined_sku_info_ordinal.columns)
+
+# Print the shape
+print(f"Shape of df_joined_sku_info_ordinal: ({num_rows}, {num_cols})")
+%python
+
+shape = (spark.table("dev.sandbox.pg_hhc_cluster_sku_info").count(), len(spark.table("dev.sandbox.pg_hhc_cluster_sku_info").columns))
+shape
+%python
+# saving to sandbox (intializing the table)
+
+# df_joined_sku_info_ordinal.write \
+#     .option("mergeSchema", "true") \
+#     .mode("overwrite") \
+#     .saveAsTable("dev.sandbox.pg_hhc_cluster_sku_info_ordinal")
+%md
+## overall SKU info
+(including non clustered SKUs)
+-- create or replace temp view overall_sku_info as (
+      
+-- with key_eans_hhc as (
+-- select
+-- product_id,
+-- material_name,
+-- round(sum(total_sales),1) as total_sales,
+-- sum(total_trans) as total_txn,
+-- sum(total_quantity) as total_qty,
+-- round(sum(total_sales)/sum(total_quantity),1) as avg_unit_sales_price
+-- from dev.sandbox.am_hhc_ean_sales
+-- where total_trans >= 100 -- filtering for EAN with less than 100 txn
+-- group by product_id, material_name
+-- ),
+
+-- merged_info as (
+-- select t1.*, t2.material_group_name,
+-- sum(total_sales) over() as total_cat_sales,
+-- round(t1.total_sales/total_cat_sales,6) as sales_perc
+-- from(
+--       select t1.*,
+--       case when t2.cluster_idx is null then 'NA' else t2.cluster_idx end as cluster_idx
+--       from key_eans_hhc t1
+--       left join dev.sandbox.pg_hhc_cluster_sku_info t2
+--       on t1.product_id = t2.material_id) t1
+--       join (select distinct material_id, material_group_name
+--             from sandbox.am_hhc_attrs_info) t2
+--       on t1.product_id = t2.material_id
+-- )
+
+
+-- select
+-- material_group_name,
+-- product_id,
+-- material_name,
+-- total_sales,
+-- total_qty,
+-- sales_perc,
+-- cluster_idx
+-- from merged_info
+
+-- )
+%python
+
+# sdf_overall_sku_info = spark.sql("""select * from overall_sku_info""")
+
+# sdf_overall_sku_info.write \
+#     .mode("overwrite") \
+#     .option("overwriteSchema", "true") \
+#     .saveAsTable("dev.sandbox.pg_hhc_overall_sku_info")
+
+# sdf_overall_sku_info.display()
+%python
+
+pdf_cluster_sku_info.columns
+%md
+## Cluster Summary
+%python
+
+summary_query = f"""
+select
+  weight_scheme,
+  material_group_name,
+  cluster_idx,
+  count(distinct material_id) as num_skus,
+  round(sum(total_sales),1) as cluster_sales,
+  sum(total_qty) as cluster_qty,
+  round(sum(sum(total_sales)) over (partition by weight_scheme, material_group_name),1) as total_mg_sales,
+  round(cluster_sales / total_mg_sales,4) as cluster_sales_perc,
+  round(cluster_sales / cluster_qty,2) as avg_unit_price,
+  round(median(avg_unit_sales_price),2) as median_unit_sales_price,
+  mode(unit_sales_price_bracket) as mode_unit_sales_price_bracket
+from
+  dev.sandbox.pg_hhc_cluster_sku_info
+group by
+  weight_scheme,
+  material_group_name,
+  cluster_idx
+"""
+
+sdf_cluster_summary = spark.sql(summary_query)
+
+# saving to sandbox
+
+sdf_cluster_summary.write \
+    .mode("overwrite") \
+    .option("mergeSchema", "true") \
+    .saveAsTable("dev.sandbox.pg_hhc_cluster_summary_info")
+
+sdf_cluster_summary.display()
+%md
+## sandbox table lookups
+%python
+
+TOP_MGS
+%python
+
+TEST_MG = 'ALL PURPOSE CLEANER'
+print('Testing for:',TEST_MG)
+%python
+# MG Cluster summary
+
+query_clus_summary = f"""
+select *
+from dev.sandbox.pg_hhc_cluster_summary_info
+where material_group_name = '{TEST_MG}'
+order by weight_scheme, cluster_idx
+"""
+
+
+spark.sql(query_clus_summary).display()
+%md
+## price band dist.
+%python
+
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+## MG Cluster price band dist for a given weight scheme
+
+weight_scheme = 'w1'
+query_price_dist = f"""
+select
+material_group_name,
+cluster_idx,
+unit_sales_price_bracket,
+count(material_id) as num_skus
+from dev.sandbox.pg_hhc_cluster_sku_info
+where material_group_name = '{TEST_MG}'
+and weight_scheme = '{weight_scheme}'
+group by material_group_name, cluster_idx, unit_sales_price_bracket
+order by material_group_name, cluster_idx, unit_sales_price_bracket
+"""
+
+
+df_price_dist = spark.sql(query_price_dist)
+
+pdf_price_dist = df_price_dist.toPandas()
+
+
+# data plots
+pivot_df = pdf_price_dist.pivot(index='cluster_idx', columns='unit_sales_price_bracket', values='num_skus')
+pivot_df = pivot_df.reindex(sorted(pivot_df.columns), axis=1)
+
+ax = pivot_df.plot(kind='bar', stacked=True, figsize=(10, 6))
+
+plt.title(f'Price Bracket Distribution by Cluster for {TEST_MG}')
+plt.xlabel('Cluster')
+plt.ylabel('Number of SKUs')
+plt.legend(title='Price Bracket', bbox_to_anchor=(1.05, 1), loc='upper left')
+plt.xticks(rotation=0)
+
+for c in ax.containers:
+    ax.bar_label(c, label_type='center')
+
+plt.tight_layout()
+plt.show()
+%md
+## count checks
+for different weight schemes
+select weight_scheme, material_group_name, cluster_idx, count(material_id) as num_sku
+from dev.sandbox.pg_hhc_cluster_sku_info
+group by weight_scheme, material_group_name, cluster_idx
+order by material_group_name, weight_scheme, cluster_idx
+%md
+# Rough Work
+%md
+## saving the file
+select material_group_name, cluster_idx, count(material_id) as num_items
+from dev.sandbox.pg_hhc_cluster_sku_info_ordinal
+where weight_scheme = 'w1'
+group by material_group_name, cluster_idx
+select material_group_name, cluster_idx, weight_scheme, count(material_id) as num_items
+from dev.sandbox.pg_hhc_cluster_sku_info_ordinal
+group by material_group_name, cluster_idx, weight_scheme
+order by material_group_name, weight_scheme, cluster_idx
+%python
+df_source = spark.sql("select * from dev.sandbox.pg_hhc_cluster_sku_info_ordinal").toPandas()
+
+df_source.head()

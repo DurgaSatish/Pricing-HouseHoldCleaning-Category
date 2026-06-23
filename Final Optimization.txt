@@ -1,0 +1,1336 @@
+%md
+
+# Imports
+!pip install cvxpy -q
+# dbutils.library.restartPython()
+import pyspark.sql.functions as fn
+import pandas as pd
+import numpy as np
+%md
+# Elasticity Table Update
+(copy dev to prod with all 13 MGs)
+%sql
+
+-- with prod_table_elas as (
+-- select material_group_name, count(distinct mg_demand_group) as num_dg, count(distinct material_id) as num_skus
+-- from analytics.pricing.hhc_final_elasticities
+-- group by material_group_name
+-- order by material_group_name
+-- ),
+
+-- dev_table_elas as (
+-- select material_group_name, count(distinct mg_demand_group) as num_dg_dev, count(distinct material_id) as num_skus_dev
+-- from dev.sandbox.pj_hhc_final_elasticities
+-- group by material_group_name
+-- order by material_group_name)
+
+
+-- select t1.*, t2.num_dg as num_dg_prod, t2.num_skus as num_skus_prod
+--  from dev_table_elas t1
+--  left join prod_table_elas t2
+--  on t1.material_group_name = t2.material_group_name
+--  order by t1.material_group_name
+
+
+
+-- with prod_table_elas as (
+-- select *
+-- from analytics.pricing.hhc_final_elasticities
+-- order by material_group_name
+-- ),
+
+-- dev_table_elas as (
+-- select *
+-- from dev.sandbox.pj_hhc_final_elasticities
+-- order by material_group_name)
+
+-- select *
+-- from(
+
+-- select t1.*, t2.price_elasticity, t2.promo_elasticity,
+-- case when round(t1.price_elasticity,3)= round(t2.price_elasticity,3) then 'same' else 'different' end as price_elasticity_match,
+-- case when round(t1.promo_elasticity,3) = round(t2.promo_elasticity,3) then 'same' else 'different' end as promo_elasticity_match
+--  from dev_table_elas t1
+--  left join prod_table_elas t2
+--  on t1.material_id = t2.material_id
+--  and t1.region_name = t2.region_name
+--  where t2.price_elasticity is not null
+--  order by t1.material_group_name
+-- )
+-- where promo_elasticity_match = 'different' or price_elasticity_match = 'different'
+# spark.table("dev.sandbox.pj_hhc_final_elasticities") \
+#     .write.mode("overwrite") \
+#     .saveAsTable("analytics.pricing.hhc_final_elasticities")
+%md
+# Base Optimization Data
+(with price, qty, beta and error values)
+# create base optimization data and create its SQL view
+
+# parameter to change for the current price estimate
+NUM_WEEKS_CURR = 4
+
+
+query_opt_data = f"""
+
+with sku_weekly_sales as (
+  select
+  material_group_name,
+  region_name,
+  demand_group,
+  material_id,
+  week_number,
+  quantity,
+  avg_unit_price,
+  row_number() over (partition by region_name, material_id order by week_number desc) as week_rank
+  from analytics.pricing.hhc_mds_master
+),
+
+current_price_info as (
+  select
+  region_name,
+  material_id,
+  round(sum(quantity*avg_unit_price)/(sum(quantity)),2) as current_price,
+  round(avg(quantity),2) as current_qty
+  from sku_weekly_sales
+  where week_rank <= {NUM_WEEKS_CURR} ---last 4 week avg sales from MDS
+  group by region_name, material_id
+),
+
+sku_sales_agg as (
+  select
+  material_group_name,
+  demand_group,
+  material_id,
+  region_name,
+  round(avg(quantity),2) as avg_weekly_quantity,
+  round(sum(quantity*avg_unit_price)/(sum(quantity)),2) as avg_weekly_unit_price
+  from sku_weekly_sales
+  group by material_group_name, demand_group, material_id, region_name
+),
+
+sku_elasticity as (
+  select
+  region_name,
+  material_id,
+  case when price_elasticity = 0 then -0.01
+       when price_elasticity < -2 then -2
+       else price_elasticity
+       end as price_elasticity
+  from analytics.pricing.hhc_final_elasticities
+)
+
+select
+t1.*, 
+t2.price_elasticity as elasticity, 
+round(t2.price_elasticity*(t1.avg_weekly_quantity/t1.avg_weekly_unit_price),3) as beta,
+round(t2.price_elasticity*(t3.current_qty/t3.current_price),3) as beta_curr,
+round(t1.avg_weekly_quantity - beta*t1.avg_weekly_unit_price,2) as error,
+round(t3.current_qty - beta_curr*t3.current_price,2) as error_curr,
+t3.current_price as current_price,
+t3.current_qty
+from sku_sales_agg t1
+join sku_elasticity t2
+  on t1.material_id = t2.material_id
+  and t1.region_name = t2.region_name
+join current_price_info t3
+  on t1.material_id = t3.material_id
+  and t1.region_name = t3.region_name
+order by t1.material_group_name, t1.demand_group
+
+"""
+
+sdf_opt_data = spark.sql(query_opt_data)
+
+df_opt_data = sdf_opt_data.toPandas()
+sdf_opt_data.write.mode("overwrite").option('overwriteSchema', "true").saveAsTable("analytics.pricing.base_opt_data")
+
+sdf_opt_data.display()
+# base optimization data column list
+
+df_opt_data.columns
+%md
+# Model Pred Results
+%sql
+-- with temp_cte as (
+-- select
+--   t1.region_name,
+--   t1.material_id,
+--   t1.week_number,
+--   t1.quantity_actual,
+--   t1.quantity_pred,
+--   t1.avg_unit_price_mds,
+--   model as best_model
+-- from
+--   analytics.pricing.hhc_all_model_test_preds t1
+--   join (
+--     select
+--       distinct region_name,
+--       material_id,
+--       best_model
+--     from
+--       analytics.pricing.hhc_all_model_results_best_model
+--   ) t2
+--   on t1.region_name = t2.region_name
+--   and t1.material_id = t2.material_id
+--   and t1.model = t2.best_model
+
+-- )
+
+
+-- select t1.*, t2.avg_unit_price, t2.quantity, t2.material_group_name
+-- from temp_cte t1
+-- join mds_master_view t2
+-- on t1.material_id = t2.material_id
+-- and t1.region_name = t2.region_name
+-- and t1.week_number = t2.week_number
+-- where t1.quantity_actual != t2.quantity
+
+
+-- these two SKU have different values for quantity in MDS and model pred results table
+-- 2000112
+-- 2070051
+# def optimize_prices(base_df, material_group, demand_group, region_name):
+#     """
+#     Optimize SKU prices to maximize total revenue for a given material group and demand group for a given region.
+
+#     Returns:
+#     - dict: A dictionary mapping material_id to optimal price.
+#     """
+
+#     df = base_df[
+#         (base_df['material_group_name'] == material_group) &
+#         (base_df['demand_group'] == demand_group) &
+#         (base_df['region_name'] == region_name)
+#     ].copy()
+
+    
+
+#     if df.empty:
+#         print("No SKUs found for the specified material group and demand group.")
+#         return {}
+    
+
+#     n = len(df)
+    
+#     # Extract parameters
+#     beta = df['beta'].values
+#     error = df['error'].values
+#     current_price = df['current_price'].values
+#     elasticity = df['elasticity'].values
+    
+#     # Define variables
+#     P = cp.Variable(n)
+    
+#     # Define price bounds
+#     Pmin = 0.95 * current_price
+#     Pmax = 1.10 * current_price
+    
+#     # Initialize constraints list
+#     constraints = []
+    
+#     # Price bounds constraints
+#     constraints += [P >= Pmin, P <= Pmax]
+    
+#     # Elasticity constraints
+#     for i in range(n):
+#         if elasticity[i] < -1:
+#             constraints += [P[i] <= current_price[i]]
+#         elif elasticity[i] > -1:
+#             constraints += [P[i] >= current_price[i]]
+#         # If elasticity == -1, no additional constraint is added
+    
+#     # objective function (maximize total revenue)
+#     revenue_terms = cp.multiply(beta, cp.square(P)) + cp.multiply(error, P)
+#     total_revenue = cp.sum(revenue_terms)
+#     objective = cp.Maximize(total_revenue)
+    
+
+#     prob = cp.Problem(objective, constraints)
+    
+
+#     try:
+#         prob.solve()
+#     except Exception as e:
+#         print(f"An error occurred during optimization: {e}")
+#         return {}
+    
+#     if prob.status not in ["optimal", "optimal_inaccurate"]:
+#         print(f"Optimization problem did not solve successfully. Status: {prob.status}")
+#         return {}
+    
+
+#     optimal_prices = P.value
+    
+#     
+#     result = dict(zip(df['material_id'], optimal_prices))
+    
+#     return result
+%md
+## Driver Code
+%md
+# Optimization (df)
+import cvxpy as cp
+
+def optimize_prices(base_df, material_group_name, demand_group, region_name):
+    """
+    Optimize SKU prices to maximize total revenue for a given material group, demand group and a region.
+
+    Returns:
+    Pandas DataFrame: A dataframe containing the optimization results with price, qty and sales related columns.
+    """
+
+
+    df = base_df[
+        (base_df['material_group_name'] == material_group_name) &
+        (base_df['demand_group'] == demand_group) &
+        (base_df['region_name'] == region_name)
+    ].copy()
+
+    COL_LIST = [
+            'material_group_name', 'demand_group', 'region_name', 'material_id',
+            'current_price', 'optimal_price', 'perc_change_price', 'current_qty']
+
+    if df.empty:
+        print("No SKUs found for the specified material group, demand group, and region.")
+        return pd.DataFrame(columns=COL_LIST)
+    
+    n = len(df)
+    
+  
+    beta = df['beta'].values
+    error = df['error'].values
+    current_price = df['current_price'].values
+    elasticity = df['elasticity'].values
+    
+    
+    P = cp.Variable(n)
+    
+    Pmin = 0.95 * current_price
+    Pmax = 1.10 * current_price
+    
+    
+    constraints = []
+    
+    constraints += [P >= Pmin, P <= Pmax]
+    
+    # Elasticity constraints
+    for i in range(n):
+        if elasticity[i] < -1:
+            constraints += [P[i] <= current_price[i]]
+        elif elasticity[i] > -1:
+            constraints += [P[i] >= current_price[i]]
+        # If elasticity == -1, no additional constraint is added
+    
+    # objective function (maximize total revenue)
+    revenue_terms = cp.multiply(beta, cp.square(P)) + cp.multiply(error, P)
+    # R = Q*P = (beta*P + error)*P
+    total_revenue = cp.sum(revenue_terms)
+    objective = cp.Maximize(total_revenue)
+
+    prob = cp.Problem(objective, constraints)
+    
+
+    try:
+        prob.solve()
+    except Exception as e:
+        print(f"An error occurred during optimization: {e}")
+        return pd.DataFrame(columns=COL_LIST)
+    
+
+    if prob.status not in ["optimal", "optimal_inaccurate"]:
+        print(f"Optimization problem did not solve successfully. Status: {prob.status}")
+        return pd.DataFrame(columns=COL_LIST)
+    
+
+    optimal_prices = P.value
+    
+    # calculate percentages and other sales/qty related columns
+    df['optimal_price'] = optimal_prices
+    df['perc_change_price'] = ((df['optimal_price'] - df['current_price']) / df['current_price']) * 100
+    
+
+
+    try:
+        df_optimized_values = df[COL_LIST].copy()
+        df_optimized_values = df_optimized_values.round(2)
+    except KeyError as e:
+        raise KeyError(f"Column(s) in COL_LIST not found in DataFrame: {e}")
+    except Exception as e:
+        raise Exception(f"Error encountered while processing columns: {e}")
+
+    FINAL_COLS = ['material_group_name', 'demand_group', 'region_name', 'material_id',
+                  'current_price', 'optimal_price', 'perc_change_price', 'current_qty']
+
+    
+    return df_optimized_values[FINAL_COLS]
+%md
+## Single MG Run
+# sample run for a given MG-DG-REGION triplet
+
+material_group_name = 'TOILET CLEANERS'
+demand_group = 'DG-1'
+region_name = 'ABU DHABI'
+
+base_df = df_opt_data.copy()
+
+
+df_optimized_values = optimize_prices(base_df=base_df, material_group_name=material_group_name, demand_group=demand_group, region_name=region_name)
+
+
+df_optimized_values.display()
+df_opt_data.material_group_name.unique()
+MG_DG_DICT = {'WASHING UP': ['DG-1', 'DG-2'],
+              'DISINFECTANTS': ['DG-1', 'DG-2'],
+              'GLASS CLEANERS': ['DG-2'],
+              'ALL PURPOSE CLEANER': ['DG-3'],
+              'BLEACH':['DG-1', 'DG-2'],
+              'SCOURING CREAMS': ['DG-1'],
+              'TOILET CLEANERS': ['DG-3']}
+
+mg_dg_df = pd.DataFrame([
+    {'material_group_name': k, 'demand_group': v} for k, values in MG_DG_DICT.items() for v in values
+])
+
+df_opt_data = df_opt_data.merge(mg_dg_df, on = ['material_group_name', 'demand_group'], how = 'inner')
+%md
+## All MG Run
+> analytics.pricing.optimal_price_info_base
+# RUN FOR ALL MGs
+
+df_optimized_values_master = pd.DataFrame()
+
+for material_group_name in df_opt_data['material_group_name'].unique():
+    for demand_group in df_opt_data[df_opt_data['material_group_name'] == material_group_name]['demand_group'].unique():
+        for region_name in df_opt_data[(df_opt_data['material_group_name'] == material_group_name) & (df_opt_data['demand_group'] == demand_group)]['region_name'].unique():
+            
+            base_df = df_opt_data.copy()
+            
+            df_optimized_values = optimize_prices(base_df=base_df,
+                                                  material_group_name=material_group_name,
+                                                  demand_group=demand_group,
+                                                  region_name=region_name)
+            
+            df_optimized_values_master = pd.concat([df_optimized_values_master, df_optimized_values], ignore_index=True)
+
+
+# Check for any missing triplets (MG-DG-REGION)
+unique_triplets_base = df_opt_data[['material_group_name', 'demand_group', 'region_name']].drop_duplicates()
+unique_triplets_optimized = df_optimized_values_master[['material_group_name', 'demand_group', 'region_name']].drop_duplicates()
+
+missing_triplets = unique_triplets_base.merge(unique_triplets_optimized, on=['material_group_name', 'demand_group', 'region_name'], how='left', indicator=True)
+missing_triplets = missing_triplets[missing_triplets['_merge'] == 'left_only']
+
+success_flag = 0
+if not missing_triplets.empty:
+    print("Warning: Some triplets are missing in the optimized values master DataFrame.")
+    print(missing_triplets[['material_group_name', 'demand_group', 'region_name']])
+else:
+    print("All triplets in the base data are accounted for in the optimized prices master DataFrame.\n")
+    success_flag = 1
+
+if success_flag == 1:
+    df_optimized_values_master['category_name'] = 'HOUSEHOLD CLEANING'
+    sdf_optimal_price_info_base = spark.createDataFrame(df_optimized_values_master)
+    sdf_optimal_price_info_base.write.mode('overwrite').option('overwriteSchema', 'true').saveAsTable('analytics.pricing.optimal_price_info_base')
+
+df_optimized_values_master.display()
+spark.createDataFrame(df_optimized_values_master).createOrReplaceTempView('df_optimized_values_master')
+query = """
+SELECT
+    t2.*,
+    t1.elasticity_criteria
+FROM analytics.pricing.hhc_final_elasticities AS t1
+JOIN df_optimized_values_master AS t2
+    ON t1.region_name = t2.region_name
+    AND t1.material_id = t2.material_id
+"""
+
+df_save = spark.sql(query).toPandas()
+df_save.to_csv('/Workspace/Users/811710@lulumea.com/Price Optimization/updated_optimal_prices.csv', index = False)
+%md
+## Base results check
+%sql
+select
+  material_group_name,
+  demand_group,
+  region_name,
+  count(distinct material_id) as num_skus,
+  min(perc_change_price) as min_perc_change,
+  max(perc_change_price) as max_perc_change
+from
+  analytics.pricing.optimal_price_info_base
+group by
+  material_group_name,
+  demand_group,
+  region_name
+order by material_group_name, region_name, demand_group
+
+
+-- select
+--   material_group_name,
+--   count(distinct demand_group) as num_dg,
+--   count(distinct region_name) as num_regions
+-- from
+--   analytics.pricing.optimal_price_info_base
+-- group by
+--   material_group_name
+-- order by
+--   material_group_name
+spark.table("analytics.pricing.optimal_price_info_base").toPandas().columns
+%md
+# Competitor Price Intel
+> - base table: - analytics.pricing.hhc_competitor_price_info
+%md
+## Base table
+%sql
+select *
+from analytics.pricing.hhc_competitor_price_info
+%md
+## Price Intel merged view
+(single lulu price vs competitor price)
+%sql
+CREATE OR REPLACE TEMP VIEW competitor_merged_price_info_view as (
+with sku_weekly_sales as (
+  select
+  material_group_name,
+  region_name,
+  demand_group,
+  material_id,
+  week_number,
+  quantity,
+  avg_unit_price,
+  row_number() over (partition by region_name, material_id order by week_number desc) as week_rank
+  from analytics.pricing.hhc_mds_master
+),
+
+current_price_info as (
+  select
+  material_group_name,
+  demand_group,
+  material_id,
+  round(sum(quantity*avg_unit_price)/(sum(quantity)),2) as lulu_price_aug
+  from sku_weekly_sales
+  where week_rank <= 4 ---last 4 week avg sales from MDS
+  group by material_group_name, demand_group, material_id
+),
+
+merged_price_intel_info as (
+select t1.*,
+case when t2.product_found_flag = 1 then t2.carrefour_price else NULL end as competitor_price,
+case when t2.product_found_flag = 1 then 1 else 0 end as direct_match_found,
+competitor_price-t1.lulu_price_aug as price_diff,
+price_diff/t1.lulu_price_aug as price_diff_perc
+
+from current_price_info t1
+left join analytics.pricing.hhc_competitor_price_info t2
+on t1.material_id = t2.lulu_product_id
+)
+
+select * from merged_price_intel_info
+)
+query_comp_price_comparison = """
+select material_group_name, price_direction, num_skus,
+sum(num_skus) over(partition by material_group_name) as total_skus,
+num_skus/total_skus as perc_sku
+
+from(
+    select
+    material_group_name,
+    case when competitor_price > lulu_price_aug then 'comp>lulu'
+        when competitor_price <= lulu_price_aug then 'lulu>=comp'
+        else NULL
+        end as price_direction,
+    count(material_id) as num_skus
+    from competitor_merged_price_info_view
+    where direct_match_found = 1
+    group by material_group_name, price_direction
+)
+order by material_group_name, price_direction
+"""
+
+spark.sql(query_comp_price_comparison).toPandas().head(26)
+%md
+## MG-DG SKU match
+(aggregate match % values)
+# MG-DG level avg. price diff
+query_price_diff_agg = """
+with mg_dg_price_info_agg as (
+select
+material_group_name,
+demand_group,
+round(avg(price_diff_perc),4) as avg_perc_price_diff,
+round(avg(direct_match_found),4) as perc_match_found,
+count(material_id) as num_skus
+from competitor_merged_price_info_view
+group by material_group_name, demand_group
+)
+
+select *
+from mg_dg_price_info_agg
+order by material_group_name, demand_group
+"""
+
+df_price_diff_agg = spark.sql(query_price_diff_agg)
+
+df_price_diff_agg.display()
+%md
+## Regional merged info
+(final regional current price, model price and competitor price along with revenue function params (beta, error etc.))
+> saved to: 'analytics.pricing.opt_param_comp_merged_price_info'
+from pyspark.sql.functions import col, when, round
+
+query_price_intel_merged = """
+with competitor_merged_price_info as (
+  select
+    t1.*,
+    t2.elasticity,
+    t2.avg_weekly_quantity as avg_qty,
+    t2.avg_weekly_unit_price as avg_unit_price,
+    t2.beta,
+    t2.beta_curr,
+    t2.error,
+    t2.error_curr,
+    case
+      when t3.product_found_flag = 1 then t3.carrefour_price
+      else NULL
+    end as competitor_price,
+    case
+      when t3.product_found_flag = 1 then 1
+      else 0
+    end as direct_match_found
+  from
+    analytics.pricing.optimal_price_info_base t1
+    left join analytics.pricing.base_opt_data t2
+    on t1.material_id = t2.material_id
+    and t1.region_name = t2.region_name
+    left join analytics.pricing.hhc_competitor_price_info t3
+    on t1.material_id = t3.lulu_product_id
+)
+
+select
+category_name,
+material_group_name, 
+demand_group, 
+region_name, 
+material_id, 
+current_price,
+avg_unit_price,
+optimal_price as model_price, 
+perc_change_price as model_price_delta, 
+current_qty,
+avg_qty,
+elasticity,
+beta,
+beta_curr,
+error,
+error_curr,
+competitor_price,
+direct_match_found
+from competitor_merged_price_info
+"""
+
+df_price_info_merged = spark.sql(query_price_intel_merged)
+
+
+# Join with df_price_diff_agg to impute for missing competitor prices
+df_price_info_merged = df_price_info_merged.join(
+    df_price_diff_agg, 
+    on=['material_group_name', 'demand_group'], 
+    how='left'
+)
+
+df_price_info_merged = df_price_info_merged.drop('perc_match_found', 'num_skus') \
+    .withColumnRenamed('avg_perc_price_diff', 'avg_dg_price_diff_perc')
+
+
+df_price_info_merged = df_price_info_merged.withColumn(
+    'competitor_price_adj',
+    when(
+        col('competitor_price').isNull(),
+        round(col('current_price') * (1 + col('avg_dg_price_diff_perc')), 2)
+    ).otherwise(col('competitor_price')))
+
+
+df_price_info_merged = df_price_info_merged.withColumn(
+    'comp_price_imputated_flag', 
+    col('competitor_price').isNull())
+
+pdf_price_info_merged = df_price_info_merged.toPandas()
+
+df_price_info_merged.write.mode('overwrite').option('overwriteSchema', "true").saveAsTable('analytics.pricing.opt_param_comp_merged_price_info')
+
+df_price_info_merged.display()
+spark.table("analytics.pricing.opt_param_comp_merged_price_info").toPandas().columns
+%md
+# Margin Info
+> - analytics.pricing.hhc_sku_gp_info_raw
+> - analytics.pricing.hhc_sku_gp_info_opt
+%md
+## Base table
+START_DATE_GP = '2024-05-01'
+END_DATE_GP = '2024-07-31'
+
+query_gp_base = f"""
+with sales_data as (
+  SELECT
+  t2.material_id,
+  t3.region_name,
+  INT(CONCAT(YEAR(t1.business_day), LPAD(MONTH(t1.business_day), 2, '0'))) AS year_month,
+  ROUND(SUM(t1.amount), 2) AS sales
+  FROM gold.transaction.uae_pos_transactions AS t1
+  JOIN gold.material.material_master AS t2 ON t1.product_id = t2.material_id
+  JOIN gold.store.store_master AS t3 ON t1.store_id = t3.store_id
+  WHERE
+      t1.business_day BETWEEN '{START_DATE_GP}' AND '{END_DATE_GP}' --selecting last 3 months
+      and t1.product_id in (select distinct material_id
+                            from analytics.pricing.opt_param_comp_merged_price_info) --selecting only HHC SKUs
+      AND t1.transaction_type IN ('SALE', 'SELL_MEDIA')
+      AND t1.amount > 0
+      AND t1.quantity > 0
+      AND t3.region_name in
+          ('ABU DHABI',
+           'DUBAI',
+           'SHARJAH',
+           'AL AIN')
+  GROUP BY t2.material_id, t3.region_name, year_month
+  ORDER BY t2.material_id, t3.region_name, year_month
+),
+
+
+gp_data as (
+  SELECT
+  material_id,
+  case 
+  when region = 'AUH' then 'ABU DHABI' 
+  when region = 'SHJ' then 'SHARJAH' 
+  when region = 'ALN' then 'AL AIN'
+  when region = 'DXB' then 'DUBAI'
+  end as region_name,
+  year_month,
+  coalesce(gp_wth_chargeback, AVG(gp_wth_chargeback) OVER (PARTITION BY material_id, region)) as gp_wth_chargeback
+  FROM gold.business.gross_profit
+  WHERE
+      country = 'AE'
+  AND material_id in (select distinct material_id
+                      from analytics.pricing.opt_param_comp_merged_price_info) --selecting only HHC SKUs
+  AND year_month <= '202407'
+  ORDER BY material_id, region, year_month
+),
+
+sku_level_gp_info as (
+select
+a.material_id,
+a.region_name,
+a.year_month,
+a.sales,
+round((a.sales*b.gp_wth_chargeback)/100,3) gp_val
+from sales_data a 
+left join gp_data b on a.material_id = b.material_id
+and a.region_name = b.region_name
+and a.year_month = b.year_month
+)
+
+
+select
+t2.material_group_name,
+t2.demand_group,
+t1.*
+from sku_level_gp_info t1
+join (select distinct material_id, material_group_name, demand_group
+      from analytics.pricing.opt_param_comp_merged_price_info) t2
+on t1.material_id = t2.material_id
+
+"""
+
+df_sku_gp_info_raw = spark.sql(query_gp_base)
+
+df_sku_gp_info_raw.write.mode('overwrite').option('overwriteSchema', "true").saveAsTable('analytics.pricing.hhc_sku_gp_info_raw')
+
+df_sku_gp_info_raw.display()
+%md
+## Final Info
+> analytics.pricing.sku_gp_perc_info_final
+%sql
+
+CREATE OR REPLACE TEMP VIEW sku_gp_perc_final_view as (
+
+WITH sku_gp_perc_info as (
+SELECT
+    material_group_name,
+    demand_group,
+    material_id,
+    region_name,
+
+    -- Total sales and gross profit over the last 3 months
+    ROUND(SUM(sales),2) AS sales_3m,
+    ROUND(SUM(gp_val),2) AS gp_val_3m,
+    ROUND(coalesce(gp_val_3m/sales_3m,0),4) as gp_perc_3m,
+
+    -- Sales and gross profit for the last month (202407)
+    ROUND(SUM(CASE WHEN year_month = '202407' THEN sales ELSE 0 END),2) AS sales_lm,
+    ROUND(SUM(CASE WHEN year_month = '202407' THEN gp_val ELSE 0 END),2) AS gp_val_lm,
+    ROUND(coalesce(gp_val_lm/sales_lm,0),4) as gp_perc_lm
+
+    FROM
+        analytics.pricing.hhc_sku_gp_info_raw
+    GROUP BY
+        material_group_name,
+        demand_group,
+        material_id,
+        region_name
+)
+
+select *,
+
+    -- Material Group Level GP% over 3 months
+    ROUND(SUM(gp_val_3m) OVER (PARTITION BY material_group_name, region_name) /
+    SUM(sales_3m) OVER (PARTITION BY material_group_name, region_name),4) AS mg_gp_perc_3m,
+
+    -- Material Group Level GP% for the last month
+    ROUND(SUM(gp_val_lm) OVER (PARTITION BY material_group_name, region_name) /
+    SUM(sales_lm) OVER (PARTITION BY material_group_name, region_name),4) AS dg_gp_perc_lm,
+
+    -- Demand Group Level GP% over 3 months
+    ROUND(SUM(gp_val_3m) OVER (PARTITION BY material_group_name, demand_group, region_name) /
+    SUM(sales_3m) OVER (PARTITION BY material_group_name, demand_group, region_name),4) AS dg_gp_perc_3m,
+
+    -- Demand Group Level GP% for the last month
+    ROUND(SUM(gp_val_lm) OVER (PARTITION BY material_group_name, region_name) /
+    SUM(sales_lm) OVER (PARTITION BY material_group_name, region_name),4) AS mg_gp_perc_lm,
+
+    ROUND(gp_perc_3m/mg_gp_perc_3m,2) as mg_gp_idx_3m,
+    ROUND(gp_perc_3m/dg_gp_perc_3m,2) as dg_gp_idx_3m,
+    ROUND(gp_perc_lm/mg_gp_perc_lm,2) as mg_gp_idx_lm,
+    ROUND(gp_perc_lm/dg_gp_perc_lm,2) as dg_gp_idx_lm
+
+FROM
+    sku_gp_perc_info
+)
+# write to analytics
+
+spark.table("sku_gp_perc_final_view").write.mode('overwrite').option('overwriteSchema', "true").saveAsTable('analytics.pricing.sku_gp_perc_info_final')
+%md
+# Sales Trends
+> - analytics.pricing.hhc_sku_sales_delta
+query_sales_delta = """
+
+WITH sales_info_agg as (
+  SELECT
+  t2.material_group_name,
+  t2.material_id,
+  t3.region_name,
+  INT(CONCAT(YEAR(t1.business_day), LPAD(MONTH(t1.business_day), 2, '0'))) AS year_month,
+  ROUND(SUM(t1.amount), 2) AS sales
+  FROM gold.transaction.uae_pos_transactions AS t1
+  JOIN gold.material.material_master AS t2 ON t1.product_id = t2.material_id
+  JOIN gold.store.store_master AS t3 ON t1.store_id = t3.store_id
+  WHERE
+      t1.business_day BETWEEN to_date(date_trunc('month', add_months('2024-07-31', -23))) AND '2024-07-31' 
+      --selecting last 2 years
+      and t1.product_id in (select distinct material_id
+                            from analytics.pricing.opt_param_comp_merged_price_info) --selecting only HHC SKUs
+      AND t1.transaction_type IN ('SALE', 'SELL_MEDIA')
+      AND t1.amount > 0
+      AND t1.quantity > 0
+      AND t3.region_name in
+          ('ABU DHABI',
+           'DUBAI',
+           'SHARJAH',
+           'AL AIN')
+  GROUP BY t2.material_group_name, t2.material_id, t3.region_name, year_month
+  ORDER BY t2.material_group_name, t2.material_id, t3.region_name, year_month
+),
+
+agg_sales AS (
+    SELECT
+        material_group_name,
+        material_id,
+        region_name,
+        -- Aggregate sales for the first and last years
+        SUM(CASE WHEN year_month BETWEEN '202208' AND '202307' THEN sales ELSE 0 END) AS first_year_sales,
+        SUM(CASE WHEN year_month BETWEEN '202308' AND '202407' THEN sales ELSE 0 END) AS last_year_sales,
+        -- Aggregate sales for the previous and last quarters
+        SUM(CASE WHEN year_month BETWEEN '202402' AND '202404' THEN sales ELSE 0 END) AS prev_quarter_sales,
+        SUM(CASE WHEN year_month BETWEEN '202405' AND '202407' THEN sales ELSE 0 END) AS last_quarter_sales
+    FROM
+        sales_info_agg
+    GROUP BY
+        material_group_name, material_id, region_name
+),
+
+final_calculations AS (
+    SELECT
+        material_group_name,
+        material_id,
+        region_name,
+
+        -- Calculate material-level percentage changes
+        ((last_year_sales - first_year_sales) / NULLIF(first_year_sales, 0)) AS sales_change_perc_mat,
+        ((last_quarter_sales - prev_quarter_sales) / NULLIF(prev_quarter_sales, 0)) AS sales_change_perc_lq,
+
+        -- Calculate material group-level total sales
+        SUM(first_year_sales) OVER (PARTITION BY material_group_name, region_name) AS mg_first_year_sales,
+        SUM(last_year_sales) OVER (PARTITION BY material_group_name, region_name) AS mg_last_year_sales,
+
+        SUM(prev_quarter_sales) OVER (PARTITION BY material_group_name, region_name) AS mg_prev_quarter_sales,
+        SUM(last_quarter_sales) OVER (PARTITION BY material_group_name, region_name) AS mg_last_quarter_sales
+    FROM
+        agg_sales
+)
+
+SELECT
+    material_group_name,
+    material_id,
+    region_name,
+    ROUND(sales_change_perc_mat,4) as sales_change_perc_mat,
+    ROUND(sales_change_perc_lq,4) as sales_change_perc_lq,
+
+    -- Calculate material group-level percentage changes
+    ROUND(((mg_last_year_sales - mg_first_year_sales) / NULLIF(mg_first_year_sales, 0)),4) AS mg_sales_change_perc_mat,
+    ROUND(((mg_last_quarter_sales - mg_prev_quarter_sales) / NULLIF(mg_prev_quarter_sales, 0)),4) AS mg_sales_change_perc_lq
+FROM
+    final_calculations
+ORDER BY material_group_name, material_id, region_name
+
+"""
+
+df_sku_sales_delta = spark.sql(query_sales_delta)
+
+df_sku_sales_delta.write.mode('overwrite').option('overwriteSchema', "true").saveAsTable('analytics.pricing.hhc_sku_sales_delta')
+
+df_sku_sales_delta.display()
+%md
+# Column Info (All tables)
+# table: analytics.pricing.base_opt_data
+
+COLS_1 = ['material_group_name', 'demand_group', 'material_id', 'region_name',
+       'avg_weekly_quantity', 'avg_weekly_unit_price', 'elasticity', 'beta',
+       'beta_curr', 'error', 'error_curr', 'current_price', 'current_qty']
+
+
+# table: analytics.pricing.optimal_price_info_base
+
+COLS_2 = ['material_group_name', 'demand_group', 'region_name', 'material_id',
+       'current_price', 'optimal_price', 'perc_change_price', 'current_qty',
+       'category_name']
+
+
+# table: analytics.pricing.opt_param_comp_merged_price_info
+
+COLS_3 = ['material_group_name', 'demand_group', 'category_name', 'region_name',
+       'material_id', 'current_price', 'avg_unit_price', 'model_price',
+       'model_price_delta', 'current_qty', 'avg_qty', 'elasticity', 'beta',
+       'beta_curr', 'error', 'error_curr', 'competitor_price',
+       'direct_match_found', 'avg_dg_price_diff_perc', 'competitor_price_adj',
+       'comp_price_imputated_flag']
+
+
+# table: analytics.pricing.sku_gp_perc_info_final
+COLS_4 = ['material_group_name', 'demand_group', 'material_id', 'region_name',
+       'sales_3m', 'gp_val_3m', 'gp_perc_3m', 'sales_lm', 'gp_val_lm',
+       'gp_perc_lm', 'mg_gp_perc_3m', 'dg_gp_perc_lm', 'dg_gp_perc_3m',
+       'mg_gp_perc_lm', 'mg_gp_idx_3m', 'dg_gp_idx_3m', 'mg_gp_idx_lm',
+       'dg_gp_idx_lm']
+
+
+# table: analytics.pricing.hhc_sku_sales_delta
+COLS_5 = ['material_group_name', 'material_id', 'region_name',
+       'sales_change_perc_mat', 'sales_change_perc_lq',
+       'mg_sales_change_perc_mat', 'mg_sales_change_perc_lq']
+%md
+# Master Merged View
+%sql
+
+-- final merged table
+
+CREATE OR REPLACE TEMP VIEW hhc_final_merged_view_all_metrics AS (
+
+WITH joined_data AS (
+    SELECT DISTINCT
+        base.material_group_name,
+        base.demand_group,
+        base.material_id,
+        base.region_name,
+        base.avg_weekly_quantity,
+        base.avg_weekly_unit_price,
+        base.elasticity,
+        base.beta,
+        base.beta_curr,
+        base.error,
+        base.error_curr,
+        base.current_price,
+        base.current_qty,
+        opt.optimal_price,
+        opt.perc_change_price,
+        opt.category_name,
+        comp.competitor_price,
+        comp.direct_match_found,
+        comp.avg_dg_price_diff_perc,
+        comp.competitor_price_adj,
+        comp.comp_price_imputated_flag,
+        sku.sales_3m,
+        sku.gp_val_3m,
+        sku.gp_perc_3m,
+        sku.sales_lm,
+        sku.gp_val_lm,
+        sku.gp_perc_lm,
+        sku.mg_gp_perc_3m,
+        sku.dg_gp_perc_lm,
+        sku.dg_gp_perc_3m,
+        sku.mg_gp_perc_lm,
+        sku.mg_gp_idx_3m,
+        sku.dg_gp_idx_3m,
+        sku.mg_gp_idx_lm,
+        sku.dg_gp_idx_lm,
+        sales_delta.sales_change_perc_mat,
+        sales_delta.sales_change_perc_lq,
+        sales_delta.mg_sales_change_perc_mat,
+        sales_delta.mg_sales_change_perc_lq,
+        contri.mg_sales_contri
+    FROM analytics.pricing.base_opt_data AS base
+    LEFT JOIN analytics.pricing.optimal_price_info_base AS opt
+        ON base.material_id = opt.material_id
+        AND base.region_name = opt.region_name
+    LEFT JOIN analytics.pricing.opt_param_comp_merged_price_info AS comp
+        ON base.material_id = comp.material_id
+        AND base.region_name = comp.region_name
+    LEFT JOIN analytics.pricing.sku_gp_perc_info_final AS sku
+        ON base.material_id = sku.material_id
+        AND base.region_name = sku.region_name
+    LEFT JOIN analytics.pricing.hhc_sku_sales_delta AS sales_delta
+        ON base.material_id = sales_delta.material_id
+        AND base.region_name = sales_delta.region_name
+    LEFT JOIN analytics.pricing.hhc_cluster_sku_info_remapped as contri
+        ON base.material_id = contri.material_id
+)
+SELECT * FROM joined_data
+
+)
+# # data files (df) for export
+# df_base_opt_data = spark.table("analytics.pricing.base_opt_data").toPandas()
+# df_model_price = spark.table("analytics.pricing.optimal_price_info_base").toPandas()
+# df_comp_price = spark.table("analytics.pricing.opt_param_comp_merged_price_info").toPandas()
+# df_gp_perc = spark.table("analytics.pricing.sku_gp_perc_info_final").toPandas()
+# df_sales_delta = spark.table("analytics.pricing.hhc_sku_sales_delta").toPandas()
+# df_final_merged = spark.table("hhc_final_merged_view_all_metrics").toPandas()
+
+# export_df_list = [df_base_opt_data, df_model_price, df_comp_price, df_gp_perc, df_sales_delta, df_final_merged]
+
+# for df in export_df_list:
+#     print(df.shape)
+%md
+# Final Price Rec.
+%md
+## Data Prep
+import pandas as pd
+
+df_final_merged = spark.table("hhc_final_merged_view_all_metrics")
+
+FINAL_COLS = [
+ 'category_name',
+ 'material_group_name',
+ 'demand_group',
+ 'material_id',
+ 'region_name',
+ 'current_price',
+ 'current_qty',
+ 'optimal_price',
+ 'perc_change_price',
+ 'competitor_price_adj',
+ 'gp_perc_3m',
+ 'sales_change_perc_mat',
+ 'beta_curr',
+ 'error_curr',
+ 'mg_sales_contri'
+]
+
+df_rec_price_base_data = df_final_merged.toPandas()[FINAL_COLS]
+
+# creating the 'insufficient_info_flag' column
+df_rec_price_base_data['insufficient_info_flag'] = (
+    df_rec_price_base_data[['competitor_price_adj', 'gp_perc_3m', 'sales_change_perc_mat']].isnull().any(axis=1).astype(int)
+)
+
+# filtering only for non problematic SKU records
+df_rec_price_base_data_cln = df_rec_price_base_data[df_rec_price_base_data.insufficient_info_flag==0].copy()
+
+if df_rec_price_base_data_cln.isna().sum().sum() == 0:
+    print('No Nulls Present in any columns')
+
+
+df_rec_price_base_data_cln.head()
+%md
+## Rec Price Calculation
+import pandas as pd
+
+df = df_rec_price_base_data_cln.copy()
+
+
+DELTA_THRES_COMPETITION = 0.05  # 5% threshold for competitor price adjustments
+MAX_PRICE_DECREASE_GP_6_10 = 0.02  # 2% max decrease for GP margin between 6% and 10%
+MAX_PRICE_INCREASE_SALES_DECLINE = 0.05  # 5% max increase for declining sales
+PRICE_CHANGE_LOWER_BOUND = -0.05  # -5% from current price
+PRICE_CHANGE_UPPER_BOUND = 0.10  # +10% from current price
+
+
+# Initialize recommended_price with optimal_price
+df['recommended_price'] = df['optimal_price']
+
+
+# Initialize a flag to indicate if the price is finalized at any stage
+df['price_finalized'] = False
+
+
+# A) GP Margin Based Price Adjustment
+def gp_margin_adjustment(row):
+    gp_margin = row['gp_perc_3m']
+    current_price = row['current_price']
+    optimal_price = row['recommended_price']
+
+    # If GP margin ≤ 5%
+    if gp_margin <= 0.05:
+        if optimal_price < current_price:
+            row['recommended_price'] = current_price
+            row['price_finalized'] = True
+
+    elif 0.051 <= gp_margin <= 0.10:
+        max_decrease_price = current_price * (1 - MAX_PRICE_DECREASE_GP_6_10)
+        if optimal_price < max_decrease_price:
+            row['recommended_price'] = max_decrease_price
+
+    else:
+        # GP margin > 10%, accept optimal_price as is
+        pass
+    return row
+
+df = df.apply(gp_margin_adjustment, axis=1)
+
+
+# B) Competitor Based Price Adjustment
+def competitor_price_adjustment(row):
+    if row['price_finalized']:
+        return row
+
+    optimal_price = row['recommended_price']
+    competitor_price = row['competitor_price_adj']
+    delta = DELTA_THRES_COMPETITION
+
+    upper_limit = competitor_price * (1 + delta)
+    lower_limit = competitor_price * (1 - delta)
+
+    if optimal_price > upper_limit:
+        row['recommended_price'] = upper_limit
+    elif optimal_price >= lower_limit and optimal_price <= upper_limit:
+        pass
+    elif optimal_price < lower_limit:
+        row['recommended_price'] = lower_limit
+    return row
+
+df = df.apply(competitor_price_adjustment, axis=1)
+
+
+# C) Sales Trend Based Price Adjustment
+def sales_trend_adjustment(row):
+    if row['price_finalized']:
+        return row
+
+    sales_change = row['sales_change_perc_mat']
+    current_price = row['current_price']
+    optimal_price = row['recommended_price']
+
+    if sales_change < -0.10:
+        max_increase_price = current_price * (1 + MAX_PRICE_INCREASE_SALES_DECLINE)
+        if optimal_price > max_increase_price:
+            row['recommended_price'] = max_increase_price
+    else:
+        pass
+    return row
+
+df = df.apply(sales_trend_adjustment, axis=1)
+
+
+# Ensuring final recommended_price is within -5% to +10% of current_price
+def enforce_price_change_bounds(row):
+    current_price = row['current_price']
+    recommended_price = row['recommended_price']
+    lower_bound = current_price * (1 + PRICE_CHANGE_LOWER_BOUND)
+    upper_bound = current_price * (1 + PRICE_CHANGE_UPPER_BOUND)
+
+    if recommended_price < lower_bound:
+        row['recommended_price'] = lower_bound
+    elif recommended_price > upper_bound:
+        row['recommended_price'] = upper_bound
+    return row
+
+
+df = df.apply(enforce_price_change_bounds, axis=1)
+
+
+df['perc_change_rec_price'] = ((df['recommended_price'] - df['current_price']) / df['current_price']) * 100
+
+
+# Prepare the final DataFrame
+df_rec_price_final_info = df[
+    [
+        'category_name',
+        'material_group_name',
+        'demand_group',
+        'material_id',
+        'region_name',
+        'current_qty',
+        'current_price',
+        'optimal_price',
+        'competitor_price_adj',
+        'gp_perc_3m',
+        'sales_change_perc_mat',
+        'recommended_price',
+        'perc_change_price',
+        'perc_change_rec_price',
+        'beta_curr',
+        'error_curr',
+        'mg_sales_contri'
+    ]
+
+].copy()
+
+
+df_rec_price_final_info = df_rec_price_final_info.reset_index(drop=True)
+
+
+df_rec_price_final_info['recommended_price'] = df_rec_price_final_info.recommended_price.round(2)
+df_rec_price_final_info['perc_change_rec_price'] = df_rec_price_final_info.perc_change_rec_price.round(2)
+
+
+df_rec_price_final_info.display()
+sdf_rec_price_final_info = spark.createDataFrame(df_rec_price_final_info)
+
+sdf_rec_price_final_info.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable("analytics.pricing.final_rec_price")
+%md
+# File Saves
+# %python
+
+# import pandas as pd
+# import requests
+# from google.oauth2 import service_account
+# from googleapiclient.discovery import build
+# from googleapiclient.http import MediaIoBaseUpload
+# from io import BytesIO
+
+
+# # --------------------------------------------------------
+# # Assigning the source DataFrame to be exported to var 'source_df'
+# source_df = df_rec_price_final_info.copy()
+
+# # Share the file with personal email
+# user_email = 'piyush@loyalytics.in'
+
+# # Output Filename
+
+# OUTPUT_FILE_NAME = 'final_rec_price.csv'
+# # --------------------------------------------------------
+
+
+# # URL to the service account credentials file on Google Drive
+# CREDS_FILE_ID = '136mbHGvmasRscEblZJVOK9cXnEU94h3F'
+# credentials_url = f'https://drive.google.com/uc?export=download&id={CREDS_FILE_ID}'
+
+# # Download the credentials file
+# response = requests.get(credentials_url)
+# if response.status_code == 200:
+#     with open('credentials.json', 'wb') as f:
+#         f.write(response.content)
+# else:
+#     print(f"Failed to download credentials file. Status code: {response.status_code}")
+
+# # Authenticate using the downloaded service account credentials
+# SERVICE_ACCOUNT_FILE = 'credentials.json'
+# SCOPES = ['https://www.googleapis.com/auth/drive.file']
+# credentials = service_account.Credentials.from_service_account_file(
+#     SERVICE_ACCOUNT_FILE, scopes=SCOPES)
+
+# # Build the Drive API client
+# service = build('drive', 'v3', credentials=credentials)
+
+
+# # Convert DataFrame to CSV and store it in a BytesIO object
+# csv_buffer = BytesIO()
+# source_df.to_csv(csv_buffer, index=False)
+# csv_buffer.seek(0)
+
+
+# file_metadata = {
+#     'name': OUTPUT_FILE_NAME,
+#     'mimeType': 'application/vnd.google-apps.spreadsheet'
+# }
+
+# # Media file upload using BytesIO object
+# media = MediaIoBaseUpload(csv_buffer, mimetype='text/csv', resumable=True)
+
+# # Upload the file to Google Drive
+# file = service.files().create(body=file_metadata, media_body=media, fields='id').execute()
+
+# print(f"File uploaded successfully. File ID: {file.get('id')}")
+
+
+# # Get and print file metadata
+# file_id = file.get('id')
+# file_metadata = service.files().get(fileId=file_id, fields='id, name, mimeType, parents, owners').execute()
+# print(f"File name: {file_metadata['name']}")
+
+
+# # Function to share the file
+# def share_file(service, file_id, email):
+#     permission = {
+#         'type': 'user',
+#         'role': 'writer',
+#         'emailAddress': email
+#     }
+#     try:
+#         service.permissions().create(fileId=file_id, body=permission).execute()
+#         print(f"File shared successfully with {email}")
+#     except Exception as e:
+#         print(f"Error sharing file: {str(e)}")
+
+
+
+# share_file(service, file_id, email=user_email)
+
+# # List the 3 most recent files in the Drive
+# results = service.files().list(
+#     pageSize=3, 
+#     orderBy="modifiedTime desc", 
+#     fields="files(id, name, modifiedTime)"
+# ).execute()
+# items = results.get('files', [])
+
+# if not items:
+#     print('No files found.')
+# else:
+#     print('3 most recent files:')
+#     for item in items:
+#         print(f"{item['name']} (ID: {item['id']}, Modified: {item['modifiedTime']})")
+%md
+# Rough Space
+%sql
+
+select distinct category_name from gold.material.material_master
+where department_class_name in ('SUPER MARKET', 'FRESH FOOD')
+
+-- select distinct department_class_name
+-- from gold.material.material_master
+# import ace_tools as tools
+
+# Get the table data
+df_pandas = spark.table("gold.material.material_attributes").toPandas()
+
+# Calculate null counts and total entries
+total_entries = len(df_pandas)
+df_missing_values = df_pandas.isnull().sum().reset_index()
+df_missing_values.columns = ['column_name', 'missing_values_count']
+
+# Add total entries and missing rate
+df_missing_values['total_entries'] = total_entries
+df_missing_values['missing_rate'] = df_missing_values['missing_values_count'] / total_entries
+
+# Display the result
+df_missing_values.head(100)
